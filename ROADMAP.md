@@ -119,3 +119,49 @@ Current time split (4091-token single chunk, approx.): QSA 165 ms, routed MoE 21
    - Removes the ~250 ms first-prefill rocBLAS init spike (4.3k -> 5.9k tok/s on first request).
 
 **Quality / verification gates for every step:** CTest GPU parity (`hip_fused_parity`, `hip_qsa_parity`, `qsa_lora`, `ggml_quants`, `inkling2_moe`, `hip_primitives`), KL divergence vs current baseline, verbatim copy-context, live multi-turn tool-call, 1M-context capacity, and image inference.
+
+### 6.1 DONE — Long-context decode throughput (MTP drafter KV window)
+
+**Symptom (R9700, `Qwen4-35B-A3B` EXL3 4bpw, `--mtp --draft-k 3`):** decode ran at
+**~220-240 tok/s** for short prompts but collapsed to **~100 tok/s** as soon as the prompt
+passed ~16K tokens, and stayed there up to 300K+ tokens.
+
+**Root cause:** the MTP drafter kept its own 1-layer QSA KV cache in a **hard-coded
+16,384-token window** (`init_mtp_kv_cache(mtp_kv_, arena_, 16384)`). Past that mark the
+drafter had no room left, `mtp_remaining_slots()` returned 0, the server's `spec_room`
+went negative and **speculative decoding was switched off entirely** — the decode fell
+back to plain M=1 stepping, i.e. roughly half the throughput (the MTP acceptance rate on
+this model is ~2-3 accepted drafts per step).
+
+**Fix:** the drafter window now scales with the context instead of being a fixed 16K cap
+(`nefon/csrc/runtime/engine.cu`, `plan_mtp_kv_tokens()`):
+- Auto size = the smaller of the requested `--max-context` and what the 10-layer main KV
+  pool can still hold after the drafter takes its share; explicit override via
+  `--mtp-kv-tokens <tok>`.
+- The drafter KV is allocated *before* the main pool claims the remaining arena, so the
+  main pool never loses the ability to hold the requested context.
+- When the window does run out (context longer than the window), it now **restarts**
+  instead of disabling speculation: RoPE is relative, so a fresh window stays numerically
+  valid and the drafter merely degrades to "response-local" (acceptance ~2.0 instead of
+  ~3.0) instead of dropping to M=1.
+- The drafter KV window is kept contiguous (position-relative) in every decode path, which
+  also fixes a stale-slot bug that hurt the acceptance rate after a prefix-cache restore.
+
+**Measured on the R9700 (`--kv-cache kvarn-k4v4 --max-context 1048576`):**
+
+| prompt tokens | decode before | decode after |
+| ---: | ---: | ---: |
+| 3,956 | 234 tok/s | 235 tok/s |
+| 19,792 | 104 tok/s | **238 tok/s** |
+| 49,325 | ~100 tok/s | **190 tok/s** |
+| 98,603 | ~92 tok/s | **224 tok/s** |
+| 296,273 | ~80 tok/s | **192 tok/s** |
+
+Cost: the drafter window takes 1,152 MiB at 1M tokens (INT8 K/V + per-32-group scales +
+indexer pool), leaving the main pool 6,694 MiB = 1,144,320 tokens (>= the 1M context).
+
+**Follow-up (not done):** after a *prefix-cache hit* the drafter KV cannot be rebuilt
+(the backbone's per-token hidden states are not in the ring), so the drafter runs
+response-local there: acceptance ~2.0-2.3 instead of ~3.0, i.e. ~175-205 tok/s instead of
+~240 tok/s. Storing the 1-layer drafter KV in the PrefixRing chunks (+~16% ring bytes)
+would restore the full acceptance rate on cache-hit turns.

@@ -355,6 +355,8 @@ int main(int argc, char** argv) {
         Qwen4Tokenizer tok;
         tok.load(opt.model_dir);
 
+        // The MTP drafter KV window is sized against the context the server will serve.
+        opt.ecfg.max_context_tokens = opt.scfg.max_context_override;
         HyperFoldEngine engine;
         engine.init(opt.model_dir, opt.ecfg);
 

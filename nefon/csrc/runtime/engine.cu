@@ -14,6 +14,44 @@
 
 namespace hf {
 
+namespace {
+
+// VRAM cost of ONE token in the 10-layer main QSA KV pool (KVarN tiles or legacy INT8 pages).
+size_t qsa_main_kv_bytes_per_token(kvarn::KVarNMode mode) {
+    constexpr int KV_HEADS = QsaPagedKvCache::KV_HEADS;  // 2
+    constexpr int HEAD_DIM = QsaPagedKvCache::HEAD_DIM;    // 256
+    constexpr int GROUPS   = HEAD_DIM / ModelConfig::KV_QUANT_GROUP;
+    constexpr int LAYERS   = ModelConfig::NUM_QSA_LAYERS; // 10
+    constexpr int PAGE     = QsaPagedKvCache::PAGE_SIZE;  // 256
+    size_t bytes_per_page = 0;
+    if (mode != kvarn::KVarNMode::OFF) {
+        const int v_bits = (mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
+        const kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(HEAD_DIM, 4, v_bits);
+        bytes_per_page = static_cast<size_t>(LAYERS) *
+            (2ULL * KV_HEADS * static_cast<size_t>(L.tile_bytes) +
+             1ULL * QsaPagedKvCache::BLOCKS_PAGE * QsaPagedKvCache::IDX_DIM * sizeof(half));
+    } else {
+        bytes_per_page = static_cast<size_t>(LAYERS) *
+            (2ULL * PAGE * KV_HEADS * HEAD_DIM * sizeof(int8_t) +
+             2ULL * PAGE * KV_HEADS * GROUPS * sizeof(half) +
+             1ULL * QsaPagedKvCache::BLOCKS_PAGE * QsaPagedKvCache::IDX_DIM * sizeof(half));
+    }
+    return bytes_per_page / PAGE;
+}
+
+// VRAM cost of ONE token in the 1-layer MTP drafter KV cache (INT8 K/V + scales + indexer pool).
+size_t mtp_kv_bytes_per_token() {
+    constexpr int KV_HEADS = QsaPagedKvCache::KV_HEADS;
+    constexpr int HEAD_DIM = QsaPagedKvCache::HEAD_DIM;
+    constexpr int GROUPS   = HEAD_DIM / ModelConfig::KV_QUANT_GROUP;
+    return KV_HEADS * HEAD_DIM                        // INT8 K  (2 heads x 256 dim)
+         + KV_HEADS * HEAD_DIM                        // INT8 V  (2 heads x 256 dim)
+         + 2ULL * KV_HEADS * GROUPS * sizeof(half)    // K/V per-32-group scales
+         + (QsaPagedKvCache::IDX_DIM * sizeof(half)) / 4;  // indexer pool: one 4-token block / token
+}
+
+}  // namespace
+
 extern int g_hf_diag_moe_override;
 extern int g_hf_diag_qsa_ksel;
 extern cublasHandle_t g_exl3_prefill_cublas;
@@ -1035,6 +1073,58 @@ HyperFoldEngine::~HyperFoldEngine() {
     release();
 }
 
+// Sizes the MTP drafter KV window (tokens).
+//
+// The drafter keeps its own 1-layer QSA KV cache. It used to be a fixed 16,384-token
+// window: once the prompt passed that mark the drafter had no room left, the server
+// stopped speculating altogether and decode throughput fell by ~2x on every long
+// context. The window now scales with the context the main KV pool can serve, while
+// never taking so much VRAM that the main pool can no longer hold the requested
+// context.
+int HyperFoldEngine::plan_mtp_kv_tokens(kvarn::KVarNMode mode) const {
+    const size_t main_bpt = qsa_main_kv_bytes_per_token(mode);
+    const size_t mtp_bpt  = mtp_kv_bytes_per_token();
+    // Pool metadata that does not scale with the token count (raw index tail, LazyPHOTON
+    // block masks, KVarN sink/tail tiles).
+    const size_t pool_fixed = 32ULL << 20;
+    const size_t usable = (arena_.remaining() > pool_fixed) ? (arena_.remaining() - pool_fixed) : 0;
+
+    // Tokens the main pool holds when the drafter takes nothing.
+    const size_t pool_only = usable / main_bpt;
+    // Tokens the drafter may occupy while the main pool still covers the requested context.
+    size_t mtp_budget = usable;
+    if (cfg_.max_context_tokens > 0) {
+        const size_t need = static_cast<size_t>(cfg_.max_context_tokens) * main_bpt;
+        mtp_budget = (usable > need) ? (usable - need) : 0;
+    }
+    const size_t by_budget = mtp_budget / mtp_bpt;
+    // Self-consistent size: drafter covers exactly what the main pool can still hold.
+    const size_t self_consistent = usable / (main_bpt + mtp_bpt);
+
+    size_t want = self_consistent;
+    if (cfg_.max_context_tokens > 0) {
+        want = std::min(want, static_cast<size_t>(cfg_.max_context_tokens));
+    }
+    if (cfg_.mtp_kv_tokens > 0) {
+        want = static_cast<size_t>(cfg_.mtp_kv_tokens);
+    }
+
+    size_t tokens = std::min(want, by_budget);
+    // Keep the legacy 16K window as a floor (it is the minimum a useful drafter needs)
+    // and never starve the main pool.
+    tokens = std::max(tokens, std::min<size_t>(16384, pool_only));
+    tokens = std::min(tokens, pool_only);
+    tokens = (tokens / QsaPagedKvCache::PAGE_SIZE) * QsaPagedKvCache::PAGE_SIZE;
+    tokens = std::max<size_t>(QsaPagedKvCache::PAGE_SIZE, tokens);
+    if (cfg_.mtp_kv_tokens > 0 && tokens != static_cast<size_t>(cfg_.mtp_kv_tokens)) {
+        std::fprintf(stderr,
+                     "[MTP KV] Requested drafter window of %d tokens clamped to %zu "
+                     "(the main KV pool must still hold %d context tokens)\n",
+                     cfg_.mtp_kv_tokens, tokens, cfg_.max_context_tokens);
+    }
+    return static_cast<int>(tokens);
+}
+
 void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConfig& cfg) {
     release();
     cfg_ = cfg;
@@ -1186,11 +1276,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     }
     has_photon_gdn_anchor_ = false;
 
-    // 4. Allocate Dual-Slot Recurrent States (Arena Partition 4: ~124 MiB) + optional M2 MTP KV (18 MiB)
+    // 4. Allocate Dual-Slot Recurrent States (Arena Partition 4: ~124 MiB)
     state_.alloc(arena_);
-    if (weights_.mtp.loaded) {
-        init_mtp_kv_cache(mtp_kv_, arena_, 16384);
-    }
 
     // 4b. Continuous Batching Extra Slots (123.1 MiB each for slots 1..max_batch_slots_-1)
     {
@@ -1300,7 +1387,21 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     // Pin hot decode activation buffer in sm_86 L2 Persistence Window
     arena_.pin_l2_buffer(stream_compute_, d_mixed_, 8ULL * ModelConfig::HIDDEN_SIZE * sizeof(half));
 
-    // 6. Claim 100% of remaining GPU VRAM for Dedicated QSA Paged KV Cache Pool (Arena Partition 6)
+    // 6. MTP drafter KV window (1 QSA layer). Sized so the drafter can cover the whole
+    //    context the main KV pool holds; a short window means speculative decoding has to
+    //    be switched off past that point, which halves decode throughput on long prompts.
+    //    Allocated here (after every other arena consumer, before the pool claims the
+    //    remainder) because the drafter window and the main pool compete for the same VRAM.
+    if (weights_.mtp.loaded) {
+        const int mtp_tokens = plan_mtp_kv_tokens(kv_mode);
+        init_mtp_kv_cache(mtp_kv_, arena_, mtp_tokens);
+        std::fprintf(stderr,
+                     "[MTP KV] Drafter window: %d tokens (%.1f MiB) | drafter KV covers the full context\n",
+                     mtp_kv_.max_tokens,
+                     double(mtp_kv_.max_tokens) * double(mtp_kv_bytes_per_token()) / (1024.0 * 1024.0));
+    }
+
+    // 7. Claim 100% of remaining GPU VRAM for Dedicated QSA Paged KV Cache Pool (Arena Partition 6)
     kv_.init_from_remaining_arena(arena_, kv_mode);
     if (cfg_.vram_kv_cap_override > 0 && cfg_.vram_kv_cap_override < kv_.max_tokens) {
         const int capped_pages = std::max(1, cfg_.vram_kv_cap_override / QsaPagedKvCache::PAGE_SIZE);
@@ -2187,9 +2288,9 @@ const float* HyperFoldEngine::forward_tokens(
         HF_CUDA_CHECK(cudaMemcpyAsync(
             d_m1_packet_, h_pkt, sizeof(M1InputPacket), cudaMemcpyHostToDevice, stream_compute_));
         HF_CUDA_CHECK(cudaEventRecord(ev_m1_dma_[pkt_idx], stream_compute_));
-        // Keep MTP QSA KV synchronized when M=1 graphed fallback runs
-        if (weights_.mtp.loaded && kv_.seq_len > 0 && mtp_kv_.seq_len == kv_.seq_len - 1 &&
-            mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+        // Keep the MTP drafter KV window contiguous (position-relative, so it stays valid
+        // even when the drafter KV is out of sync with the backbone KV).
+        if (weights_.mtp.loaded && kv_.seq_len > 0 && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
             launch_mtp_prefill_chunk(
                 d_prev_streams_, tokens, 1, mtp_kv_.seq_len,
                 weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
@@ -5443,7 +5544,14 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     int64_t verify_tokens[DualSlotRecurrentState::MAX_VERIFY_TOK] = {};
     verify_tokens[0] = pending_token;
 
-    const int mtp_base_pos = mtp_kv_.seq_len;
+    // The drafter KV is a bounded window over the sequence. When it runs out of room we
+    // restart it instead of giving up on speculation: RoPE is relative, so a fresh window
+    // stays numerically valid, the drafter merely loses the older context.
+    int mtp_base_pos = mtp_kv_.seq_len;
+    if (mtp_base_pos + draft_k + 1 > mtp_kv_.max_tokens) {
+        mtp_base_pos = 0;
+        mtp_kv_.seq_len = 0;
+    }
     const float* cur_streams = d_prev_streams_;
     float* next_streams = d_mtp_streams_a_;
     float* alt_streams  = d_mtp_streams_b_;
@@ -5982,9 +6090,12 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
     verify_tokens[0] = pending_token;
     for (int i = 0; i < draft_k; ++i) verify_tokens[i + 1] = draft_tokens[i];
 
+    // Keep the MTP drafter KV window contiguous: the pending token's drafter input belongs
+    // at the window tail. The window is position-relative, so this stays valid even when
+    // the drafter KV is out of sync with the backbone KV (e.g. after a prefix-cache
+    // restore, where the drafter window restarts at 0).
     const int mtp_base_pos = weights_.mtp.loaded ? mtp_kv_.seq_len : 0;
-    if (weights_.mtp.loaded && kv_.seq_len > 0 && mtp_kv_.seq_len == kv_.seq_len - 1 &&
-        mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+    if (weights_.mtp.loaded && kv_.seq_len > 0 && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
         launch_mtp_prefill_chunk(
             d_prev_streams_, &pending_token, 1, mtp_kv_.seq_len,
             weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);

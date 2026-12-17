@@ -234,9 +234,10 @@ public:
         if (weights_.mtp.loaded) return std::min(cfg_.dfly2_draft_k, 3);
         return 0;
     }
-    int  mtp_remaining_slots() const {
-        return weights_.mtp.loaded ? std::max(0, mtp_kv_.max_tokens - mtp_kv_.seq_len) : 0;
-    }
+    // Capacity of the MTP drafter KV window (tokens). The drafter KV is a *window*:
+    // when it runs out of room it restarts (RoPE is relative) instead of blocking
+    // speculative decoding, so the window capacity is what limits drafting.
+    int  mtp_window_capacity() const { return weights_.mtp.loaded ? mtp_kv_.max_tokens : 0; }
     SpeculativeAcceptResult decode_step_speculative(
         int64_t pending_token,
         int draft_k,
@@ -250,7 +251,7 @@ public:
         const int max_lk = std::min({4, std::max(draft_k, 2),
                                      std::max(0, total_context_capacity() - kv_.seq_len - 1)});
         const int lk = (max_lk >= 2 && cfg_.ngram_draft) ? lookup_ngram_draft(pending_token, max_lk, lookup_draft) : 0;
-        if (lk >= 2 && (!weights_.mtp.loaded || dfly2_.loaded || lk <= mtp_remaining_slots() - 1)) {
+        if (lk >= 2 && (!weights_.mtp.loaded || dfly2_.loaded || lk <= mtp_window_capacity() - 1)) {
             return decode_step_speculative_external(pending_token, lookup_draft, lk, params, step_counter);
         }
         if (dfly2_.loaded) {
@@ -317,6 +318,10 @@ public:
     void forward_chunk_all_hidden(const int64_t* tokens, int M);
 
 private:
+    // Sizes the MTP drafter KV window so speculative decoding survives long contexts
+    // without starving the main 10-layer QSA KV pool.
+    int  plan_mtp_kv_tokens(kvarn::KVarNMode mode) const;
+
     EngineRuntimeConfig cfg_{};
     StaticGpuArena arena_;
     HostHugePageDma host_dma_;

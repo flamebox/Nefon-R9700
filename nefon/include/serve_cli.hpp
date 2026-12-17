@@ -266,6 +266,11 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--draft-model") opt.draft_model_path = next();
         else if (a == "--mmproj") opt.mmproj_path = next();
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
+        else if (a == "--mtp-kv-tokens") {
+            int t = std::stoi(next());
+            if (t < 0) throw std::invalid_argument("--mtp-kv-tokens must be >= 0");
+            opt.ecfg.mtp_kv_tokens = t;
+        }
         else if (a == "--default-max-tokens") {
             int dmt = std::stoi(next());
             if (dmt < 1) throw std::invalid_argument("--default-max-tokens must be >= 1");
@@ -353,7 +358,7 @@ inline void print_serve_usage() {
                 "[--photon-dsa|--no-photon-dsa] [--photon-dsa-min-tail <tok>] [--photon-dsa-budget <tiles>] "
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
-                "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
+                "[--vram-kv-cap <tok>] [--max-context <tok>] [--mtp-kv-tokens <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"

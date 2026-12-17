@@ -131,6 +131,15 @@ struct EngineRuntimeConfig {
     int photon_lazy_tiles  = -1;
     // KV cache quantization mode ("int8" default, "kvarn-k4v2", or "kvarn-k4v4")
     std::string kv_cache_mode = "int8";
+    // MTP drafter KV cache capacity in tokens (0 = auto).
+    // The drafter KV used to be a hard 16,384-token window: past that the drafter had no
+    // room left, speculative decoding was switched off entirely and decode throughput
+    // halved on every long context. Auto sizes it so the drafter can cover the whole
+    // context the main KV pool can still hold (and never starves that pool).
+    int mtp_kv_tokens = 0;
+    // Target context length in tokens (0 = whatever the main KV pool can hold).
+    // Used to size the auto MTP drafter KV (see mtp_kv_tokens).
+    int max_context_tokens = 0;
     // Continuous batching concurrent request slots (0 = auto: 4 on discrete GPU >= 20 GiB INT8 KV, else 1; 1 = off; 2..8 = explicit)
     int max_batch_slots = 0;
     // Host RAM budget (GiB) for Tier-1 MoE offloading / background page-cache warming (qwen4exp; 0 = auto)

@@ -99,7 +99,7 @@ void exl3_transposed_mma_fast_kernel(
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
     if constexpr (!M_EQ_1) {
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
         union WmmaSmem {
             uint32_t s_w[NW_CTA][2][16][12];
             float s_out_w[16][128];
@@ -118,7 +118,7 @@ void exl3_transposed_mma_fast_kernel(
                 for (int kt = k_start; kt < k_end; ++kt) {
                     uint32_t a0, a1, a2, a3;
                     dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
                     const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane_id, wsmem.s_w[warp_id][kt & 1]);
 #else
                     const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
@@ -135,7 +135,7 @@ void exl3_transposed_mma_fast_kernel(
                     const uint32_t p_next = (kt + 1 < k_end) ? __ldg(tp_lane + kt_stride_u32) : 0u;
                     uint32_t a0, a1, a2, a3;
                     dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
                     const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane_id, wsmem.s_w[warp_id][kt & 1]);
 #else
                     const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
@@ -156,7 +156,7 @@ void exl3_transposed_mma_fast_kernel(
                 }
                 return;
             } else {
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
                 __syncthreads();
                 float (&s_out_w)[16][128] = wsmem.s_out_w;
 #else
@@ -543,6 +543,11 @@ void launch_exl3_linear_decode(
     int M,
     cudaStream_t stream
 ) {
+    if (w.w_eff_f16 != nullptr && M >= w.dense_min_m) {
+        launch_exl3_dense_linear(x_rot, w.w_eff_f16, y_f32, y_f16, M,
+                                 w.in_features, w.out_features, nullptr, stream);
+        return;
+    }
     launch_exl3_linear_decode_with_partials(x_rot, w, nullptr, y_f32, y_f16, M, stream);
 }
 
@@ -574,6 +579,18 @@ void launch_exl3_linear(
     int M,
     cudaStream_t stream
 ) {
+    if (w.w_eff_f16 != nullptr && M >= w.dense_min_m) {
+        if (M >= 32) {
+            launch_exl3_linear_prefill(x, scratch, w, y_f32, y_f16, M, stream);
+            return;
+        }
+        ScratchBumpAllocator sb(scratch, 32ULL << 20);
+        half* x_rot = sb.alloc_typed<half>(static_cast<size_t>(M) * w.in_features);
+        launch_wht128_in_f16(x, w.suh, x_rot, M, w.in_features, stream);
+        launch_exl3_dense_linear(x_rot, w.w_eff_f16, y_f32, y_f16, M,
+                                 w.in_features, w.out_features, scratch, stream);
+        return;
+    }
     if (M >= 32 && (w.in_features % 64 == 0) && (w.out_features % 128 == 0)) {
         launch_exl3_linear_prefill(x, scratch, w, y_f32, y_f16, M, stream);
         return;
@@ -605,6 +622,11 @@ void launch_exl3_linear_prerotated(
     int M,
     cudaStream_t stream
 ) {
+    if (w.w_eff_f16 != nullptr && M >= w.dense_min_m) {
+        launch_exl3_dense_linear(x_rot, w.w_eff_f16, y_f32, y_f16, M,
+                                 w.in_features, w.out_features, scratch, stream);
+        return;
+    }
     if (M > 8) {
         launch_exl3_linear_prefill(x_rot, scratch, w, y_f32, y_f16, M, stream, true);
         return;
@@ -746,7 +768,7 @@ void exl3_multi_splitk_6bit_kernel(
     Dq6LaneMeta m6(lane_id);
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
     if constexpr (!M_EQ_1) {
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
         __shared__ uint32_t s_w[4][2][16][12];
 #endif
         if (M > 1) {
@@ -759,7 +781,7 @@ void exl3_multi_splitk_6bit_kernel(
             for (int kt = k_start; kt < k_end; ++kt) {
                 uint32_t a0, a1, a2, a3;
                 dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
                 const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane_id, s_w[warp_id][kt & 1]);
 #else
                 const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
@@ -1003,7 +1025,7 @@ void exl3_multi_fused_k1_6bit_wmma_kernel(
     Dq6LaneMeta m6(lane_id);
     wmma_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     const wmma_hv_t zero_hv = {};
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
     union MultiFusedSmem {
         uint32_t s_w[8][2][16][12];
         float s_out[8][128];
@@ -1013,7 +1035,7 @@ void exl3_multi_fused_k1_6bit_wmma_kernel(
     for (int kt = 0; kt < total_kt; ++kt) {
         uint32_t a0, a1, a2, a3;
         dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
         const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane_id, mfsmem.s_w[warp_id][kt & 1]);
 #else
         const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
@@ -1024,7 +1046,7 @@ void exl3_multi_fused_k1_6bit_wmma_kernel(
         x_wptr   += 16;
     }
 
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
     __syncthreads();
     float (&s_out)[8][128] = mfsmem.s_out;
 #else
@@ -3283,7 +3305,7 @@ void moe_gate_up_verify_routed_4bit_kernel(
         Dq6LaneMeta m6(lane);
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
         {
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
             __shared__ uint32_t s_w[4][2][16][12];
 #endif
             const int wcol = lane & 15;
@@ -3305,7 +3327,7 @@ void moe_gate_up_verify_routed_4bit_kernel(
                 }
                 uint32_t a0, a1, a2, a3;
                 dq8_mul1_6bit_reg_mma_a(p_lo, p_hi, m6, a0, a1, a2, a3);
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
                 const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, s_w[warp][i & 1]);
 #else
                 const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
@@ -3471,7 +3493,7 @@ void moe_gate_up_verify_routed_4bit_kernel(
     }
 #if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
     {
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
         __shared__ uint32_t s_w[4][2][16][12];
 #endif
         const int wcol = lane & 15;
@@ -3488,7 +3510,7 @@ void moe_gate_up_verify_routed_4bit_kernel(
             const uint32_t p_next = (i + 1 < KT_PER) ? __ldg(tp_lane + kt_stride) : 0u;
             uint32_t a0, a1, a2, a3;
             dq8_mul1_4bit_reg_mma_a(p_lo, lane, a0, a1, a2, a3);
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
             const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, s_w[warp][i & 1]);
 #else
             const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
@@ -3658,7 +3680,7 @@ void moe_down_verify_routed_4bit_splitk_kernel(
         Dq6LaneMeta m6(lane);
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
         {
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
             __shared__ uint32_t s_w[4][2][16][12];
 #endif
             const int wcol = lane & 15;
@@ -3680,7 +3702,7 @@ void moe_down_verify_routed_4bit_splitk_kernel(
                 }
                 uint32_t a0, a1, a2, a3;
                 dq8_mul1_6bit_reg_mma_a(p_lo, p_hi, m6, a0, a1, a2, a3);
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
                 const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, s_w[warp][i & 1]);
 #else
                 const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);
@@ -3843,7 +3865,7 @@ void moe_down_verify_routed_4bit_splitk_kernel(
     }
 #if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
     {
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
         __shared__ uint32_t s_w[4][2][16][12];
 #endif
         const int wcol = lane & 15;
@@ -3860,7 +3882,7 @@ void moe_down_verify_routed_4bit_splitk_kernel(
             const uint32_t next_w = (i + 1 < KT_PER) ? __ldg(tp_lane + kt_stride) : 0u;
             uint32_t a0, a1, a2, a3;
             dq8_mul1_4bit_reg_mma_a(cur_w, lane, a0, a1, a2, a3);
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
             const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, s_w[warp][i & 1]);
 #else
             const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane);

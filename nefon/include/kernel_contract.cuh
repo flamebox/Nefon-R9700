@@ -150,6 +150,21 @@ void launch_exl3_linear(
     cudaStream_t stream
 );
 
+// Dense FP16 fallback for EXL3 linears whose bitrate has no native trellis kernel
+// (load-time dequantized w.w_eff_f16 with output WHT-128 + svh folded in).
+// `x` is already `H_K(suh * x)` rotated.
+void launch_exl3_dense_linear(
+    const half* x_rot,
+    const half* w_eff_f16,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    int K,
+    int N,
+    void* scratch,
+    cudaStream_t stream
+);
+
 // Regime B (M >= 32) Smem-staged 142-TFLOPS EXL3 mul1 Prefill GEMM with fused WHT-128 + svh epilogue.
 void launch_exl3_linear_prefill(
     const half* x,

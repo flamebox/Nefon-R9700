@@ -1776,6 +1776,10 @@ static void launch_gdn_wy_prefill(
 ) {
     if (out_o_chunks_ptr != nullptr) *out_o_chunks_ptr = nullptr;
     if (out_o_intra_f16_ptr != nullptr) *out_o_intra_f16_ptr = nullptr;
+    static const bool diag_wy = (std::getenv("HF_DIAG_PROFILE_WY") != nullptr);
+    const bool do_prof_wy = diag_wy && M >= 1024;
+    cudaEvent_t we0=nullptr,we1=nullptr,we2=nullptr,we3=nullptr,we4=nullptr,we5=nullptr;
+    if (do_prof_wy) { cudaEventCreate(&we0);cudaEventCreate(&we1);cudaEventCreate(&we2);cudaEventCreate(&we3);cudaEventCreate(&we4);cudaEventCreate(&we5); cudaEventRecord(we0, stream); }
     constexpr int C = GDN_WY_CHUNK;
     constexpr int D = ModelConfig::GDN_K_HEAD_DIM; // 128
     const int num_chunks = (M + C - 1) / C;
@@ -1783,7 +1787,7 @@ static void launch_gdn_wy_prefill(
     const size_t mat_elems = static_cast<size_t>(total_ch) * C * D;
     const size_t sq_elems  = static_cast<size_t>(total_ch) * C * C;
 
-    ScratchBumpAllocator sb(wy_scratch, (M > 1024) ? (448ULL << 20) : (224ULL << 20));
+    ScratchBumpAllocator sb(wy_scratch, (M > 2048) ? (576ULL << 20) : ((M > 1024) ? (448ULL << 20) : (224ULL << 20)));
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
     auto* q_norm_f16   = sb.alloc_typed<half>(mat_elems);
     auto* k_norm_f16   = sb.alloc_typed<half>(mat_elems);
@@ -1838,6 +1842,7 @@ static void launch_gdn_wy_prefill(
     }
 #endif
 
+    if (do_prof_wy) cudaEventRecord(we1, stream);
     // 2. Batched Tensor-Core KK = K_n @ K_n^T and QK = Q_n @ K_n^T across ALL chunks & heads
     cublasSetStream(cublas, stream);
     const float one = 1.0f, zero = 0.0f;
@@ -1863,10 +1868,12 @@ static void launch_gdn_wy_prefill(
         lintra_f16, CUDA_R_16F, C, stride_sq,
         total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
+    if (do_prof_wy) cudaEventRecord(we2, stream);
     // 3. FLA 4-Level Block Inverse M = (I + A)^(-1) [64x64] -> direct FP16 ainv_f16 & lintra_f16!
     gdn_wy_invert_tril_64x64_kernel<true><<<dim3(num_chunks, 32), 128, 0, stream>>>(
         nullptr, nullptr, g_cum, beta_chunk, ainv_f16, lintra_f16);
 
+    if (do_prof_wy) cudaEventRecord(we3, stream);
     cublasGemmStridedBatchedEx(
         cublas, CUBLAS_OP_N, CUBLAS_OP_N,
         D, C, C, &one,
@@ -1913,6 +1920,7 @@ static void launch_gdn_wy_prefill(
             w_solved_f16, CUDA_R_16F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
+        if (do_prof_wy) cudaEventRecord(we4, stream);
         // 4. Native RDNA3/3.5/4 16x16x16 FP16->FP32 WMMA Chunk-State Recurrence (writes FP16 Delta directly!)
         gdn_wy_state_recurrence_wmma_kernel<<<dim3(32, 2), 256, 0, stream>>>(
             u_solved_f16, q_norm_f16, w_solved_f16, q_scaled_f16, k_end_f16, decay_ch, eff_s_in, eff_s_out, o_chunks, num_chunks, eff_rmask);
@@ -1926,6 +1934,16 @@ static void launch_gdn_wy_prefill(
             &zero,
             o_intra_f16, CUDA_R_16F, D, stride_mat,
             total_ch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+    if (do_prof_wy) {
+        cudaEventRecord(we5, stream);
+        cudaEventSynchronize(we5);
+        float a=0,b=0,c=0,d=0,e=0;
+        cudaEventElapsedTime(&a,we0,we1); cudaEventElapsedTime(&b,we1,we2);
+        cudaEventElapsedTime(&c,we2,we3); cudaEventElapsedTime(&d,we3,we4);
+        cudaEventElapsedTime(&e,we4,we5);
+        std::fprintf(stderr, "[WY-PROF M=%d] prep=%.2f kk_qk=%.2f invert=%.2f vk_w=%.2f rec+intra=%.2f scatter=%.2f tot=%.2f\n",
+                     M,a,b,c,d,e,0.0,a+b+c+d+e);
     }
     if (out_o_chunks_ptr != nullptr && bypass_scatter) {
         *out_o_chunks_ptr = o_inter_ptr;
@@ -2133,7 +2151,7 @@ static void launch_gdn_forward_impl(
     half* const*  batch_gdn_conv_ptrs,
     const GdnFusionFlags& flags
 ) {
-    ScratchBumpAllocator sb(scratch, (M > 1024) ? (640ULL << 20) : (340ULL << 20));
+    ScratchBumpAllocator sb(scratch, (M > 2048) ? (1024ULL << 20) : ((M > 1024) ? (640ULL << 20) : (340ULL << 20)));
     auto* qkv_raw_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM);
     auto* qkv_conv_f32= sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM);
     auto* z_f32       = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::GDN_V_DIM);
@@ -2144,6 +2162,15 @@ static void launch_gdn_forward_impl(
     auto* core_f32    = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::GDN_V_DIM);
     auto* normed_f16  = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::GDN_V_DIM);
     void* lin_scratch = sb.alloc((M > 1024) ? (448ULL << 20) : (224ULL << 20));
+
+    static const bool diag_prof_gdn = (std::getenv("HF_DIAG_PROFILE_GDN") != nullptr);
+    const bool do_prof_gdn = diag_prof_gdn && M >= 1024;
+    cudaEvent_t ge0 = nullptr, ge1 = nullptr, ge2 = nullptr, ge3 = nullptr, ge4 = nullptr;
+    if (do_prof_gdn) {
+        cudaEventCreate(&ge0); cudaEventCreate(&ge1); cudaEventCreate(&ge2);
+        cudaEventCreate(&ge3); cudaEventCreate(&ge4);
+        cudaEventRecord(ge0, stream);
+    }
 
 #if defined(__HIP_PLATFORM_AMD__)
     // Single-stream on HIP avoids 60 cross-stream MES event syncs per decode step for a 3.7 us kernel!
@@ -2204,6 +2231,8 @@ static void launch_gdn_forward_impl(
             launch_exl3_linear(x_f16, lin_scratch, gdn.in_proj_z,   z_f32,   nullptr,     M, stream);
         }
     }
+
+    if (do_prof_gdn) cudaEventRecord(ge1, stream);
 
     // 2. FP16 projections: in_proj_a [32, 2048] and in_proj_b [32, 2048] + gates
     //    When M <= GDN_MAX_DEC_M and !overlap_ab (single-stream HIP), fuse in_proj_a/b + gates directly into
@@ -2287,6 +2316,8 @@ static void launch_gdn_forward_impl(
         }
     }
 
+    if (do_prof_gdn) cudaEventRecord(ge2, stream);
+
     // 4. Warp-resident register sweep over GDN FP32 state
     const float* s_in  = is_batch_mode ? nullptr : (state.gdn_state[state.committed] + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_STATE_FLOATS);
     float*       s_out = is_batch_mode ? nullptr : (state.gdn_state[speculative_verify ? state.working : state.committed]
@@ -2345,6 +2376,8 @@ static void launch_gdn_forward_impl(
             fuse_ab_in_sweep ? gdn.dt_bias : nullptr);
     }
 
+    if (do_prof_gdn) cudaEventRecord(ge3, stream);
+
     // 5. Fused Sigmoid GatedRMSNorm + WHT128(out_proj.suh) -> out_proj (6-bpw, 4096 -> 2048, FP32 output)
     dim3 grid_norm(M, ModelConfig::GDN_NUM_V_HEADS);
     const bool core_is_chunked = (wy_o_chunks != nullptr || wy_o_intra_f16 != nullptr);
@@ -2366,6 +2399,19 @@ static void launch_gdn_forward_impl(
         }
     }
 
+    if (do_prof_gdn) {
+        cudaEventRecord(ge4, stream);
+        cudaEventSynchronize(ge4);
+        float a=0,b=0,c=0,d=0;
+        cudaEventElapsedTime(&a, ge0, ge1);
+        cudaEventElapsedTime(&b, ge1, ge2);
+        cudaEventElapsedTime(&c, ge2, ge3);
+        cudaEventElapsedTime(&d, ge3, ge4);
+        std::fprintf(stderr, "[GDN-PROF ord=%d M=%d] qkv+z=%.2fms ab+conv=%.2fms wy=%.2fms norm+out=%.2fms tot=%.2fms\n",
+                     gdn_ord, M, a, b, c, d, a+b+c+d);
+        cudaEventDestroy(ge0); cudaEventDestroy(ge1); cudaEventDestroy(ge2);
+        cudaEventDestroy(ge3); cudaEventDestroy(ge4);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

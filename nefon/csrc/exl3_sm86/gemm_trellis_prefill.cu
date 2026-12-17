@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace hf {
@@ -887,6 +888,80 @@ void exl3_f16_to_f32_vec_kernel(const half* __restrict__ src, float* __restrict_
     }
 }
 
+namespace {
+__global__ __launch_bounds__(256)
+void exl3_dense_gemv_f16_kernel(const half* __restrict__ x,
+                                const half* __restrict__ w_eff,
+                                float* __restrict__ y_f32,
+                                half* __restrict__ y_f16,
+                                int M, int K, int N) {
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (m >= M || n >= N) return;
+    const half* xr = x + static_cast<size_t>(m) * K;
+    const half* wr = w_eff + static_cast<size_t>(n) * K;
+    float acc = 0.0f;
+    for (int k = 0; k < K; k += 2) {
+        const uint32_t a = *reinterpret_cast<const uint32_t*>(wr + k);
+        const uint32_t b = *reinterpret_cast<const uint32_t*>(xr + k);
+        acc = dot2_f16_acc(a, b, acc);
+    }
+    if (y_f16 == nullptr) y_f32[static_cast<size_t>(m) * N + n] = acc;
+    else                  y_f16[static_cast<size_t>(m) * N + n] = __float2half(acc);
+}
+} // namespace
+
+void launch_exl3_dense_linear(
+    const half* x_rot,
+    const half* w_eff_f16,
+    float* y_f32,
+    half* y_f16,
+    int M,
+    int K,
+    int N,
+    void* scratch,
+    cudaStream_t stream
+) {
+    (void)scratch;
+    if (M <= 0 || N <= 0) return;
+    const bool out_fp32 = (y_f32 != nullptr && y_f16 == nullptr);
+    if (g_exl3_prefill_cublas != nullptr) {
+        cublasSetStream(g_exl3_prefill_cublas, stream);
+        if (out_fp32) {
+            const float alpha = 1.0f, beta = 0.0f;
+            const auto st = cublasGemmEx(
+                g_exl3_prefill_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                N, M, K,
+                &alpha,
+                w_eff_f16, CUDA_R_16F, K,
+                x_rot, CUDA_R_16F, K,
+                &beta,
+                y_f32, CUDA_R_32F, N,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            if (st != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("launch_exl3_dense_linear: cublasGemmEx failed");
+        } else {
+            const half alpha = __float2half(1.0f), beta = __float2half(0.0f);
+            const auto st = cublasGemmEx(
+                g_exl3_prefill_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                N, M, K,
+                &alpha,
+                w_eff_f16, CUDA_R_16F, K,
+                x_rot, CUDA_R_16F, K,
+                &beta,
+                y_f16, CUDA_R_16F, N,
+                CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT);
+            if (st != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("launch_exl3_dense_linear: cublasGemmEx(f16) failed");
+        }
+        return;
+    }
+    dim3 grid((N + 255) / 256, M);
+    exl3_dense_gemv_f16_kernel<<<grid, 256, 0, stream>>>(
+        x_rot, w_eff_f16, y_f32, y_f16, M, K, N);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_exl3_linear_prefill(
     const half* x,
     void* scratch,
@@ -897,6 +972,18 @@ void launch_exl3_linear_prefill(
     cudaStream_t stream,
     bool input_prerotated
 ) {
+    if (w.w_eff_f16 != nullptr && M >= w.dense_min_m) {
+        const half* xin = x;
+        if (!input_prerotated) {
+            ScratchBumpAllocator sb(scratch, 64ULL << 20);
+            half* x_rot = sb.alloc_typed<half>(static_cast<size_t>(M) * w.in_features);
+            launch_wht128_in_f16(x, w.suh, x_rot, M, w.in_features, stream);
+            xin = x_rot;
+        }
+        launch_exl3_dense_linear(xin, w.w_eff_f16, y_f32, y_f16, M,
+                                 w.in_features, w.out_features, scratch, stream);
+        return;
+    }
     static const int cublas_mode = []() {
         const char* s = std::getenv("HF_EXL3_CUBLAS");
         return s ? std::atoi(s) : 0; // 1 = folded-WHT FP32-accum, 2 = folded-WHT FP16-accum, 3 = bit-exact raw-W + FP32-WHT epilogue!
@@ -1437,7 +1524,7 @@ void moe_prefill_grouped_gate_up_swiglu_t_kernel(
     const half* __restrict__ down_suh,         // [256, 512]
     half* __restrict__ h_down_rot              // [M*8, 512] pre-rotated for down_proj!
 ) {
-    static_assert(TILE_M == 32 || TILE_M == 64, "TILE_M must be 32 or 64");
+    static_assert(TILE_M == 32 || TILE_M == 64 || TILE_M == 128 || TILE_M == 256, "TILE_M must be 32/64/128/256");
     constexpr int MAX_C = TILE_M / 8;      // 4 or 8
     constexpr int LD_PASSES = TILE_M / 32; // 1 or 2
     const int t_idx = blockIdx.y;
@@ -1778,6 +1865,204 @@ void moe_prefill_grouped_gate_up_swiglu_t_kernel(
 #endif
 }
 
+// Split projection kernels for TILE_M=128: one projection per kernel halves the
+// accumulator register footprint (W_CHUNKS=8 -> 64 floats, same as combined TILE64)
+// while amortizing each decoded 4-bit weight over up to 128 tokens.
+template <int TILE_M>
+__global__ __launch_bounds__(256)
+void moe_prefill_grouped_proj_t_kernel(
+    const MoEPrefillTask* __restrict__ tasks,
+    const int32_t* __restrict__ num_tasks,
+    const half* __restrict__ x_rot,            // [M*8, 2048]
+    const uint16_t* __restrict__ trellis,      // [256, 128, 32, 64]
+    const half* __restrict__ svh,              // [256, 512]
+    float* __restrict__ out_f32                // [M*8, 512]
+) {
+    static_assert(TILE_M == 64 || TILE_M == 128 || TILE_M == 256, "TILE_M must be 64/128/256");
+    constexpr int MAX_C = TILE_M / 8;
+    constexpr int LD_PASSES = TILE_M / 32;
+    const int t_idx = blockIdx.y;
+    if (t_idx >= *num_tasks) return;
+    const MoEPrefillTask tk = tasks[t_idx];
+    const int e = tk.expert_id;
+    const int cnt = tk.count;
+    const int off = tk.offset;
+    const int nb128 = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_tile = nb128 * 8 + warp;
+    constexpr int N_TILES = ModelConfig::MOE_INTERMEDIATE >> 4; // 32
+    constexpr int BK = 64;
+    constexpr int STRIDE_K = BK + 8;
+    constexpr int NUM_STEPS = ModelConfig::HIDDEN_SIZE / BK; // 32
+    constexpr int TILE_U32 = 32;
+
+    union SharedMem {
+        struct {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+            half x[1][TILE_M][STRIDE_K];
+            uint32_t s_w[8][2][16][12];
+#else
+            half x[2][TILE_M][STRIDE_K];
+#endif
+        } st;
+        float ep[32][128];
+    };
+    __shared__ SharedMem smem;
+
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(
+        trellis + static_cast<size_t>(e) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
+    constexpr size_t KT_STRIDE_U32 = static_cast<size_t>(N_TILES) * TILE_U32;
+    const half* x_base = x_rot + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE;
+    const int n_chunks16 = (cnt + 15) >> 4;
+    const int ld_r = tid >> 3;
+    const int ld_c = (tid & 7) << 3;
+
+    auto issue_stage = [&](int kb) {
+        #pragma unroll
+        for (int lp = 0; lp < LD_PASSES; ++lp) {
+            const int rr = lp * 32 + ld_r;
+            const bool v = (rr < cnt);
+            const half* xptr = v ? (x_base + static_cast<size_t>(rr) * ModelConfig::HIDDEN_SIZE + kb + ld_c) : x_base;
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+            cp_async_cg_16_z(&smem.st.x[0][rr][ld_c], xptr, v);
+#else
+            cp_async_cg_16_z(&smem.st.x[0][rr][ld_c], xptr, v);
+#endif
+        }
+        cp_async_commit();
+    };
+
+    issue_stage(0);
+    cp_async_wait<0>();
+    __syncthreads();
+
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    constexpr int W_CHUNKS = TILE_M / 16;
+    const int l16 = lane & 15;
+    const int hi  = lane >> 4;
+    wmma_fv8_t wd[W_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < W_CHUNKS; ++c) wd[c] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+
+    for (int step = 0; step < NUM_STEPS; ++step) {
+        if (step > 0) {
+            issue_stage(step * BK);
+            cp_async_wait<0>();
+            __syncthreads();
+        }
+        uint32_t wb[4] = {
+            __ldg(tr + 0 * KT_STRIDE_U32 + lane),
+            __ldg(tr + 1 * KT_STRIDE_U32 + lane),
+            __ldg(tr + 2 * KT_STRIDE_U32 + lane),
+            __ldg(tr + 3 * KT_STRIDE_U32 + lane)
+        };
+        tr += 4 * KT_STRIDE_U32;
+        #pragma unroll 1
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k_base = ks * 16;
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(wb[ks], lane, a0, a1, a2, a3);
+            const wmma_hv_t wa = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, smem.st.s_w[warp][0]);
+            #pragma unroll
+            for (int c = 0; c < W_CHUNKS; ++c) {
+                if (c < n_chunks16) {
+                    wd[c] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.x[0][c * 16 + l16][k_base], hi), wa, wd[c]);
+                }
+            }
+        }
+        if (step + 1 < NUM_STEPS) __syncthreads();
+    }
+    __syncthreads();
+
+    const int col4 = lane << 2;
+    const int g_col = nb128 * 128 + col4;
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(svh + static_cast<size_t>(e) * ModelConfig::MOE_INTERMEDIATE + g_col));
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x), s1 = *reinterpret_cast<const half2*>(&sv.y);
+
+    #pragma unroll
+    for (int ep_p = 0; ep_p < LD_PASSES; ++ep_p) {
+        const int r_base = ep_p * 32;
+        if (r_base >= cnt) break;
+        const int r_cnt = min(32, cnt - r_base);
+        const int n_col = warp * 16 + l16;
+        #pragma unroll
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = ep_p * 2 + lc;
+            if (c < n_chunks16) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r_loc = lc * 16 + wmma_acc_row(i, hi);
+                    if (r_loc < r_cnt) smem.ep[r_loc][n_col] = wd[c][i];
+                }
+            }
+        }
+        __syncthreads();
+        for (int r = warp; r < r_cnt; r += 8) {
+            float4 f = *reinterpret_cast<const float4*>(&smem.ep[r][col4]);
+            float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+            wht128_warp_f32(v0, v1, v2, v3, lane);
+            v0 *= __low2float(s0); v1 *= __high2float(s0);
+            v2 *= __low2float(s1); v3 *= __high2float(s1);
+            *reinterpret_cast<float4*>(out_f32 + static_cast<size_t>(off + r_base + r) * ModelConfig::MOE_INTERMEDIATE + g_col) =
+                make_float4(v0, v1, v2, v3);
+        }
+        if (ep_p + 1 < LD_PASSES) __syncthreads();
+    }
+#else
+    (void)tr; (void)x_base;
+#endif
+}
+
+// Fuse gate/up post-WHT fp32 values -> SwiGLU * down_suh -> WHT128 -> h_down_rot.
+__global__ __launch_bounds__(256)
+void moe_prefill_swiglu_downrot_kernel(
+    const float* __restrict__ gate_f32,
+    const float* __restrict__ up_f32,
+    const half* __restrict__ down_suh, // [256, 512]
+    const MoEPrefillTask* __restrict__ tasks,
+    const int32_t* __restrict__ num_tasks,
+    half* __restrict__ h_down_rot
+) {
+    const int t_idx = blockIdx.y;
+    if (t_idx >= *num_tasks) return;
+    const MoEPrefillTask tk = tasks[t_idx];
+    const int e = tk.expert_id;
+    const int cnt = tk.count;
+    const int off = tk.offset;
+    const int nb128 = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int col4 = lane << 2;
+    const int g_col = nb128 * 128 + col4;
+    const uint2 dsu = __ldg(reinterpret_cast<const uint2*>(down_suh + static_cast<size_t>(e) * ModelConfig::MOE_INTERMEDIATE + g_col));
+    const half2 ds0 = *reinterpret_cast<const half2*>(&dsu.x), ds1 = *reinterpret_cast<const half2*>(&dsu.y);
+    for (int r = warp; r < cnt; r += 8) {
+        const size_t row_off = static_cast<size_t>(off + r) * ModelConfig::MOE_INTERMEDIATE + g_col;
+        const float4 fg = *reinterpret_cast<const float4*>(gate_f32 + row_off);
+        const float4 fu = *reinterpret_cast<const float4*>(up_f32 + row_off);
+        float g0 = fg.x, g1 = fg.y, g2 = fg.z, g3 = fg.w;
+        float u0 = fu.x, u1 = fu.y, u2 = fu.z, u3 = fu.w;
+        half t0 = __float2half((g0 / (1.0f + __expf(-g0))) * u0);
+        half t1 = __float2half((g1 / (1.0f + __expf(-g1))) * u1);
+        half t2 = __float2half((g2 / (1.0f + __expf(-g2))) * u2);
+        half t3 = __float2half((g3 / (1.0f + __expf(-g3))) * u3);
+        float d0 = __half2float(__hmul(t0, __low2half(ds0)));
+        float d1 = __half2float(__hmul(t1, __high2half(ds0)));
+        float d2 = __half2float(__hmul(t2, __low2half(ds1)));
+        float d3 = __half2float(__hmul(t3, __high2half(ds1)));
+        wht128_warp_f32(d0, d1, d2, d3, lane);
+        uint2 ov;
+        half2 o0 = __floats2half2_rn(d0, d1);
+        half2 o1 = __floats2half2_rn(d2, d3);
+        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(h_down_rot + row_off) = ov;
+    }
+}
+
 template <int TILE_M>
 __global__ __launch_bounds__(256)
 void moe_prefill_grouped_down_store_t_kernel(
@@ -1790,7 +2075,7 @@ void moe_prefill_grouped_down_store_t_kernel(
     const half* __restrict__ down_svh,         // [256, 2048]
     half* __restrict__ pair_out_f16            // [M, 8, 2048] FP16
 ) {
-    static_assert(TILE_M == 32 || TILE_M == 64, "TILE_M must be 32 or 64");
+    static_assert(TILE_M == 32 || TILE_M == 64 || TILE_M == 128 || TILE_M == 256, "TILE_M must be 32/64/128/256");
     constexpr int MAX_C = TILE_M / 8;
     constexpr int LD_PASSES = TILE_M / 32;
     const int t_idx = blockIdx.y;
@@ -2925,13 +3210,15 @@ void launch_moe_prefill(
 
     static const int moe_tile_m = []() {
         if (const char* s = std::getenv("HF_MOE_TILE_M")) {
-            return (std::atoi(s) == 64) ? 64 : 32;
+            const int v = std::atoi(s);
+            return (v == 256) ? 256 : ((v == 128) ? 128 : ((v == 64) ? 64 : 32));
         }
 #if defined(__HIP_PLATFORM_AMD__)
         int dev = 0;
         cudaDeviceProp prop{};
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
             prop.integrated == 0 && prop.multiProcessorCount >= 32) {
+            if (std::strncmp(prop.gcnArchName, "gfx12", 5) == 0) return 128;
             return 64;
         }
 #endif
@@ -2965,7 +3252,7 @@ void launch_moe_prefill(
     const int total_pairs = M * ModelConfig::TOP_K; // M * 8
     const int max_tasks   = ModelConfig::NUM_EXPERTS + (total_pairs + moe_tile_m - 1) / moe_tile_m;
 
-    ScratchBumpAllocator sb(scratch, (M > 1024) ? (640ULL << 20) : (340ULL << 20));
+    ScratchBumpAllocator sb(scratch, (M > 2048) ? (1024ULL << 20) : ((M > 1024) ? (640ULL << 20) : (340ULL << 20)));
     auto* router_logits  = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::NUM_EXPERTS);
     auto* shared_scale   = sb.alloc_typed<float>(M);
     auto* topk_ids       = sb.alloc_typed<int32_t>(total_pairs);
@@ -2983,6 +3270,8 @@ void launch_moe_prefill(
     auto* x_up_rot       = sb.alloc_typed<half>(static_cast<size_t>(total_pairs) * ModelConfig::HIDDEN_SIZE);
     auto* h_down_rot     = sb.alloc_typed<half>(static_cast<size_t>(total_pairs) * ModelConfig::MOE_INTERMEDIATE);
     auto* pair_out_f16   = sb.alloc_typed<half>(static_cast<size_t>(total_pairs) * ModelConfig::HIDDEN_SIZE);
+    float* gate_proj_f32 = (moe_tile_m >= 128) ? sb.alloc_typed<float>(static_cast<size_t>(total_pairs) * ModelConfig::MOE_INTERMEDIATE) : nullptr;
+    float* up_proj_f32   = (moe_tile_m >= 128) ? sb.alloc_typed<float>(static_cast<size_t>(total_pairs) * ModelConfig::MOE_INTERMEDIATE) : nullptr;
 
     auto* sh_gate_f32    = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
     auto* sh_up_f32      = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::SHARED_INTERMEDIATE);
@@ -2992,6 +3281,15 @@ void launch_moe_prefill(
         ? sb.alloc_typed<half>(2ULL * static_cast<size_t>(M) * ModelConfig::HIDDEN_SIZE)
         : nullptr;
     void* lin_scratch    = sb.alloc(32ULL << 20);
+
+    static const bool diag_prof_moe = (std::getenv("HF_DIAG_PROFILE_MOE") != nullptr);
+    const bool do_prof_moe = diag_prof_moe && M >= 1024;
+    cudaEvent_t me0 = nullptr, me1 = nullptr, me2 = nullptr, me3 = nullptr, me4 = nullptr, me5 = nullptr;
+    if (do_prof_moe) {
+        cudaEventCreate(&me0); cudaEventCreate(&me1); cudaEventCreate(&me2);
+        cudaEventCreate(&me3); cudaEventCreate(&me4); cudaEventCreate(&me5);
+        cudaEventRecord(me0, stream);
+    }
 
     HF_CUDA_CHECK(cudaMemsetAsync(expert_counts, 0, ModelConfig::NUM_EXPERTS * sizeof(int32_t), stream));
 
@@ -3008,6 +3306,8 @@ void launch_moe_prefill(
     moe_prefill_scatter_pairs_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
         topk_ids, topk_weights, expert_offsets, expert_cursors, sorted_tok, sorted_pair, sorted_w, total_pairs);
 
+    if (do_prof_moe) cudaEventRecord(me1, stream);
+
     // 3. Gather & WHT-128 rotate routed inputs -> Grouped 4-bpw Gate+Up+SiLU+DownRot -> Deterministic Down Store
     if (moe_fused_gather) {
         moe_prefill_gather_rotate_fused_kernel<<<max_tasks, 256, 0, stream>>>(
@@ -3016,10 +3316,35 @@ void launch_moe_prefill(
         moe_prefill_gather_rotate_kernel<<<dim3(max_tasks, 2), 256, 0, stream>>>(
             x, tasks, num_tasks, sorted_tok, moe.gate_suh, moe.up_suh, x_gate_rot, x_up_rot);
     }
-    if (moe_tile_m == 64) {
+    if (do_prof_moe) cudaEventRecord(me2, stream);
+    if (moe_tile_m >= 128) {
+        const dim3 g_proj(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks);
+        if (moe_tile_m == 256) {
+            moe_prefill_grouped_proj_t_kernel<256><<<g_proj, 256, 0, stream>>>(
+                tasks, num_tasks, x_gate_rot, moe.gate_trellis, moe.gate_svh, gate_proj_f32);
+            moe_prefill_grouped_proj_t_kernel<256><<<g_proj, 256, 0, stream>>>(
+                tasks, num_tasks, x_up_rot, moe.up_trellis, moe.up_svh, up_proj_f32);
+        } else {
+            moe_prefill_grouped_proj_t_kernel<128><<<g_proj, 256, 0, stream>>>(
+                tasks, num_tasks, x_gate_rot, moe.gate_trellis, moe.gate_svh, gate_proj_f32);
+            moe_prefill_grouped_proj_t_kernel<128><<<g_proj, 256, 0, stream>>>(
+                tasks, num_tasks, x_up_rot, moe.up_trellis, moe.up_svh, up_proj_f32);
+        }
+        moe_prefill_swiglu_downrot_kernel<<<g_proj, 256, 0, stream>>>(
+            gate_proj_f32, up_proj_f32, moe.down_suh, tasks, num_tasks, h_down_rot);
+        if (do_prof_moe) cudaEventRecord(me3, stream);
+        if (moe_tile_m == 256) {
+            moe_prefill_grouped_down_store_t_kernel<256><<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks), 256, 0, stream>>>(
+                tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16);
+        } else {
+            moe_prefill_grouped_down_store_t_kernel<128><<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks), 256, 0, stream>>>(
+                tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16);
+        }
+    } else if (moe_tile_m == 64) {
         moe_prefill_grouped_gate_up_swiglu_t_kernel<64><<<dim3(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks), 256, 0, stream>>>(
             tasks, num_tasks, x_gate_rot, x_up_rot,
             moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot);
+        if (do_prof_moe) cudaEventRecord(me3, stream);
         moe_prefill_grouped_down_store_t_kernel<64><<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks), 256, 0, stream>>>(
             tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16);
     } else {
@@ -3029,6 +3354,8 @@ void launch_moe_prefill(
         moe_prefill_grouped_down_store_kernel<<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks), 256, 0, stream>>>(
             tasks, num_tasks, sorted_pair, sorted_w, h_down_rot, moe.down_trellis, moe.down_svh, pair_out_f16);
     }
+
+    if (do_prof_moe) cudaEventRecord(me4, stream);
 
     // 4. Shared Expert (6-bpw) via 142-TFLOPS Regime B GEMM (for M >= 32) or fast decode (for 9..31)
     if (moe_multi_wht) {
@@ -3094,9 +3421,27 @@ void launch_moe_prefill(
 
     // 5. 100% Deterministic reduction of 8 routed slots + shared expert (ZERO atomicAdd!)
     const int total_vec = M * (ModelConfig::HIDDEN_SIZE / 4);
+    if (do_prof_moe) cudaEventRecord(me5, stream);
     moe_prefill_reduce8_plus_shared_kernel<<<(total_vec + 255) / 256, 256, 0, stream>>>(
         pair_out_f16, sh_out_f32, shared_scale, out_f32, M);
 
+    if (do_prof_moe) {
+        cudaEvent_t me6 = nullptr;
+        cudaEventCreate(&me6);
+        cudaEventRecord(me6, stream);
+        cudaEventSynchronize(me6);
+        float a=0,b=0,c=0,d=0,e=0,f=0;
+        cudaEventElapsedTime(&a, me0, me1);
+        cudaEventElapsedTime(&b, me1, me2);
+        cudaEventElapsedTime(&c, me2, me3);
+        cudaEventElapsedTime(&d, me3, me4);
+        cudaEventElapsedTime(&e, me4, me5);
+        cudaEventElapsedTime(&f, me5, me6);
+        std::fprintf(stderr, "[MOE-PROF M=%d] router+topk=%.2fms gather=%.2fms gate_up=%.2fms down=%.2fms shared=%.2fms reduce=%.2fms tot=%.2fms\n",
+                     M, a, b, c, d, e, f, a+b+c+d+e+f);
+        cudaEventDestroy(me0); cudaEventDestroy(me1); cudaEventDestroy(me2);
+        cudaEventDestroy(me3); cudaEventDestroy(me4); cudaEventDestroy(me5); cudaEventDestroy(me6);
+    }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

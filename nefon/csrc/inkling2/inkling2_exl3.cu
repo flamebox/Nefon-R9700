@@ -259,6 +259,39 @@ void exl3_wht128_n_svh_to_bf16_kernel(
     out_bf16[static_cast<size_t>(row0 + 3) * K + k] = __float2bfloat16(v3 * s3);
 }
 
+// Stage C (FP16 output for Nefon's dense prefill cache): WHT-128 along N + svh[n].
+__global__ __launch_bounds__(256)
+void exl3_wht128_n_svh_to_f16_kernel(
+    const float* __restrict__ w_nk,
+    const half* __restrict__ svh,
+    half* __restrict__ out_f16,
+    int K,
+    int N)
+{
+    const int n_blks = N >> 7;
+    const int wg = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (wg >= K * n_blks) return;
+    const int k  = wg / n_blks;
+    const int nb = wg - k * n_blks;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (nb << 7) + (lane << 2);
+
+    float v0 = w_nk[static_cast<size_t>(row0 + 0) * K + k];
+    float v1 = w_nk[static_cast<size_t>(row0 + 1) * K + k];
+    float v2 = w_nk[static_cast<size_t>(row0 + 2) * K + k];
+    float v3 = w_nk[static_cast<size_t>(row0 + 3) * K + k];
+    wht128_warp_f32(v0, v1, v2, v3, lane);
+
+    const float s0 = __half2float(svh[row0 + 0]);
+    const float s1 = __half2float(svh[row0 + 1]);
+    const float s2 = __half2float(svh[row0 + 2]);
+    const float s3 = __half2float(svh[row0 + 3]);
+    out_f16[static_cast<size_t>(row0 + 0) * K + k] = __float2half(v0 * s0);
+    out_f16[static_cast<size_t>(row0 + 1) * K + k] = __float2half(v1 * s1);
+    out_f16[static_cast<size_t>(row0 + 2) * K + k] = __float2half(v2 * s2);
+    out_f16[static_cast<size_t>(row0 + 3) * K + k] = __float2half(v3 * s3);
+}
+
 // ============================================================================
 // 3. ExLlamaV3 Tail-Biting Ring Embedding Dequantizer (embed.trellis + embed.signs)
 //    Supports group_dim == 128 (WHT-128) and group_dim == 256 (WHT-256).
@@ -2200,6 +2233,66 @@ void launch_exl3_dequant_to_bf16(
     cudaStream_t stream)
 {
     launch_exl3_dequant_rows_to_bf16(trellis, suh, svh, out_nk_bf16, K, N, 0, N, bits, stream);
+}
+
+// Quantize rows of [N, K] without the input-side WHT_K + suh fold: applies only the
+// output-side WHT-128_N + svh, yielding W_out[N,K] such that y = W_out @ H_K(suh*x).
+// Used by the Qwen4 dense fallback for non-4/6-bit EXL3 linears (e.g. 5-bit MTP fc).
+void launch_exl3_dequant_out_to_bf16(
+    const uint16_t* trellis,
+    const half* svh,
+    __nv_bfloat16* out_nk_bf16,
+    int K,
+    int N,
+    int bits,
+    cudaStream_t stream)
+{
+    if (K <= 0 || N <= 0 || (K & 127) != 0 || (N & 127) != 0 || bits < 1 || bits > 8) {
+        throw std::runtime_error("launch_exl3_dequant_out_to_bf16: invalid K/N/bits");
+    }
+    constexpr int kMaxChunkRows = 4096;
+    const int alloc_rows = std::min(N, kMaxChunkRows);
+    float* tmp_f32 = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&tmp_f32, static_cast<size_t>(alloc_rows) * K * sizeof(float)));
+    for (int off = 0; off < N; off += alloc_rows) {
+        const int cur = std::min(alloc_rows, N - off);
+        exl3_unpack_tiles_f32_kernel<<<dim3(cur >> 4, K >> 4), 32, 0, stream>>>(
+            trellis, tmp_f32, K, N, off >> 4, bits);
+        const int n_warps = K * (cur >> 7);
+        exl3_wht128_n_svh_to_bf16_kernel<<<(n_warps + 7) / 8, 256, 0, stream>>>(
+            tmp_f32, svh + off, out_nk_bf16 + static_cast<size_t>(off) * K, K, cur);
+    }
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    HF_CUDA_CHECK(cudaFree(tmp_f32));
+}
+
+// Direct FP16 variant of launch_exl3_dequant_out_to_bf16 (no BF16 intermediate).
+void launch_exl3_dequant_out_to_f16(
+    const uint16_t* trellis,
+    const half* svh,
+    half* out_nk_f16,
+    int K,
+    int N,
+    int bits,
+    cudaStream_t stream)
+{
+    if (K <= 0 || N <= 0 || (K & 127) != 0 || (N & 127) != 0 || bits < 1 || bits > 8) {
+        throw std::runtime_error("launch_exl3_dequant_out_to_f16: invalid K/N/bits");
+    }
+    constexpr int kMaxChunkRows = 4096;
+    const int alloc_rows = std::min(N, kMaxChunkRows);
+    float* tmp_f32 = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&tmp_f32, static_cast<size_t>(alloc_rows) * K * sizeof(float)));
+    for (int off = 0; off < N; off += alloc_rows) {
+        const int cur = std::min(alloc_rows, N - off);
+        exl3_unpack_tiles_f32_kernel<<<dim3(cur >> 4, K >> 4), 32, 0, stream>>>(
+            trellis, tmp_f32, K, N, off >> 4, bits);
+        const int n_warps = K * (cur >> 7);
+        exl3_wht128_n_svh_to_f16_kernel<<<(n_warps + 7) / 8, 256, 0, stream>>>(
+            tmp_f32, svh + off, out_nk_f16 + static_cast<size_t>(off) * K, K, cur);
+    }
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    HF_CUDA_CHECK(cudaFree(tmp_f32));
 }
 
 void launch_exl3_embed_dequant_bf16(

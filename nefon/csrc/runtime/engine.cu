@@ -1048,8 +1048,15 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     {
         cudaDeviceProp prop{};
         HF_CUDA_CHECK(cudaGetDeviceProperties(&prop, cfg_.device_id));
+        // RDNA3/4 report WGPs (= physical CU / 2) in multiProcessorCount.
+        int cu_count = prop.multiProcessorCount;
+        if (prop.integrated == 0 &&
+            (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
+             std::strncmp(prop.gcnArchName, "gfx12", 5) == 0)) {
+            cu_count *= 2;
+        }
         const auto guard = hf::hip_uma::compute_dispatch_guard(
-            prop.gcnArchName, prop.multiProcessorCount, prop.integrated != 0);
+            prop.gcnArchName, cu_count, prop.integrated != 0);
         if (cfg_.max_prefill_chunk > guard.max_prefill_chunk) {
             std::fprintf(stderr,
                          "[Engine] HIP dispatch guard (%s, %d CUs): clamping max_prefill_chunk %d -> %d\n",
@@ -1230,7 +1237,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
 
     // 5. Allocate Static Compute Scratch & Graph Pool (Arena Partition 5: 480 MiB for MC<=1024, 768 MiB for MC=2048)
     const int MC = cfg_.max_prefill_chunk;
-    scratch_bytes_ = (MC > 1024) ? (768ULL << 20) : (480ULL << 20);
+    scratch_bytes_ = (MC > 2048) ? (1536ULL << 20) : ((MC > 1024) ? (768ULL << 20) : (480ULL << 20));
     scratch_base_ = arena_.alloc(scratch_bytes_, "compute_scratch_pool", 256);
     ScratchBumpAllocator sb(scratch_base_, scratch_bytes_);
 
@@ -2210,6 +2217,13 @@ const float* HyperFoldEngine::forward_tokens(
         check_cancel();
         const int chunk = std::min(M - offset, cfg_.max_prefill_chunk);
         const bool is_last_chunk = (offset + chunk == M);
+        static const bool diag_chunk_prof = (std::getenv("HF_DIAG_PROFILE_CHUNK") != nullptr);
+        cudaEvent_t ce0 = nullptr, ce1 = nullptr, ce2 = nullptr, ce3 = nullptr, ce4 = nullptr;
+        if (diag_chunk_prof) {
+            cudaEventCreate(&ce0); cudaEventCreate(&ce1); cudaEventCreate(&ce2);
+            cudaEventCreate(&ce3); cudaEventCreate(&ce4);
+            cudaEventRecord(ce0, stream_compute_);
+        }
         const bool need_df2_taps = dflash2_.loaded() && (offset + chunk > M - Qwen4DFlash2::SWA);
         const int past_len = kv_.seq_len;
 
@@ -2242,6 +2256,7 @@ const float* HyperFoldEngine::forward_tokens(
 
         // 2. Expand BF16 embeddings -> 4 FP32 residual streams [chunk, 4, 2048]
         launch_expand_streams_bf16_to_f32(d_embed_stage_, d_streams_, chunk, stream_compute_);
+        if (diag_chunk_prof) cudaEventRecord(ce1, stream_compute_);
         if (hooks && hooks->on_snap) {
             HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
             hooks->on_snap("hc_expand", d_streams_, static_cast<size_t>(chunk) * ModelConfig::HC_FLAT_DIM, false);
@@ -2381,6 +2396,7 @@ const float* HyperFoldEngine::forward_tokens(
                          chunk, past_len, g_hf_diag_moe_override, t_ple_ms, t_hc_ms, t_gdn_ms, t_qsa_ms, t_moe_ms, tot);
         }
 
+        if (diag_chunk_prof) cudaEventRecord(ce2, stream_compute_);
         // Flush final residual apply before final combine-less hyper_connection_mixer
         if (is_last_chunk && compute_logits) {
             launch_gated_residual_mix(
@@ -2395,6 +2411,7 @@ const float* HyperFoldEngine::forward_tokens(
             launch_gated_residual_apply(d_streams_, pend_y, pend_post, chunk, stream_compute_);
         }
 
+        if (diag_chunk_prof) cudaEventRecord(ce3, stream_compute_);
         // Prefill MTP QSA KV cache BEFORE overwriting d_prev_streams_ with R[past_len + chunk - 1]
         if (weights_.mtp.loaded) {
             // Feed (R[past_len-1], tokens[offset]) if continuing from a prior chunk/step
@@ -2445,6 +2462,19 @@ const float* HyperFoldEngine::forward_tokens(
         state_.ple_last_ids[0] = hist[chunk];
         state_.ple_last_ids[1] = hist[chunk + 1];
         append_recent_tokens(tokens + offset, chunk);
+        if (diag_chunk_prof) {
+            cudaEventRecord(ce4, stream_compute_);
+            cudaEventSynchronize(ce4);
+            float a=0,b=0,c=0,d=0;
+            cudaEventElapsedTime(&a, ce0, ce1);
+            cudaEventElapsedTime(&b, ce1, ce2);
+            cudaEventElapsedTime(&c, ce2, ce3);
+            cudaEventElapsedTime(&d, ce3, ce4);
+            std::fprintf(stderr, "[CHUNK-PROF past=%d ch=%d] setup=%.1fms layers=%.1fms final=%.1fms mtp+end=%.1fms tot=%.1fms\n",
+                         past_len, chunk, a, b, c, d, a+b+c+d);
+            cudaEventDestroy(ce0); cudaEventDestroy(ce1); cudaEventDestroy(ce2);
+            cudaEventDestroy(ce3); cudaEventDestroy(ce4);
+        }
         offset += chunk;
     }
 

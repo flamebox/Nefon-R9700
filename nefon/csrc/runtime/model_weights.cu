@@ -11,6 +11,11 @@
 #include <unordered_set>
 #include <fstream>
 namespace hf {
+namespace inkling2 {
+void launch_exl3_dequant_out_to_f16(const uint16_t* trellis, const half* svh,
+                                    half* out_nk_f16, int K, int N, int bits,
+                                    cudaStream_t stream);
+}
 
 namespace {
 
@@ -101,6 +106,20 @@ Exl3Linear load_exl3_linear(const SafetensorsLoader& loader, StaticGpuArena& are
 
     w.suh = load_f16(loader, arena, prefix + ".suh", 0.0f, stream);
     w.svh = load_f16(loader, arena, prefix + ".svh", 0.0f, stream);
+    // Pre-dequantize dense 6-bit linears (except the huge lm_head) into an effective
+    // FP16 [N, K] matrix for the prefill path: on RDNA4 hipBLAS FP16 GEMM reaches
+    // ~157 TFLOPS vs ~70 TFLOPS for the native trellis WMMA path. Decode keeps using
+    // the compact 6-bit trellis (bandwidth-bound). Unusual bitrates (e.g. the 5-bit
+    // mtp.fc_hidden / mtp.fc_embedding in Swift-Heretic) always need the dense path.
+    const bool rare_bits = (w.bits != 4 && w.bits != 6);
+    const bool prefill_dense = (w.bits == 6 && out_f <= 16384);
+    if (rare_bits || prefill_dense) {
+        const size_t n_elems = static_cast<size_t>(out_f) * static_cast<size_t>(in_f);
+        half* d_eff = arena.alloc_typed<half>(n_elems, (prefix + ".w_eff_f16").c_str());
+        inkling2::launch_exl3_dequant_out_to_f16(w.trellis, w.svh, d_eff, in_f, out_f, w.bits, stream);
+        w.w_eff_f16 = d_eff;
+        w.dense_min_m = rare_bits ? 1 : 32;
+    }
     return w;
 }
 
@@ -154,6 +173,10 @@ GatedResidualWeights load_gated_residual(const SafetensorsLoader& loader, Static
         load_i8_grouped_gpu(loader, arena, prefix + ".input_mix_weight_up.weight",
                             ModelConfig::HC_FLAT_DIM, ModelConfig::HC_RANK,
                             d_hc_stage_f16, gr.up_i8, gr.up_scale, stream);
+        // Keep FP16 copies for the prefill hipBLAS GEMM path (avoids dequantizing 8 MiB per
+        // gated-residual mix on every prefill chunk: ~640 MiB for all 81 mixes).
+        gr.down = load_f16(loader, arena, prefix + ".input_mix_weight_down.weight", 0.0f, stream);
+        gr.up   = load_f16(loader, arena, prefix + ".input_mix_weight_up.weight",   0.0f, stream);
     }
     if (has_inject) {
         gr.inject = load_f16(loader, arena, prefix + ".block_inject_weight.weight", 0.0f, stream);

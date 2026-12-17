@@ -1430,6 +1430,140 @@ void gr_sigmoid_mean_vec4_f16_kernel(
     *reinterpret_cast<uint4*>(mixed_f16 + static_cast<size_t>(m) * D + d8) = ov;
 }
 
+// Multi-token gated-residual RMSNorm: process TPB tokens per CTA so the
+// 16 KiB norm_w_p1 + 64 KiB inject_w weights are loaded once per CTA instead
+// of once per token (cuts L2 weight traffic ~4x on prefill).
+template <int TPB>
+__global__ __launch_bounds__(256)
+void gr_apply_rmsnorm_inject_4h_mt_kernel(
+    float* __restrict__ streams,
+    const float* __restrict__ y_prev,
+    const float* __restrict__ post_prev,
+    const half* __restrict__ norm_w_p1,
+    const half* __restrict__ inject_w,
+    half* __restrict__ normed_f16,
+    float* __restrict__ out_post_f32,
+    int M
+) {
+    constexpr int D = ModelConfig::HIDDEN_SIZE; // 2048
+    const int m_base = blockIdx.x * TPB;
+    if (m_base >= M) return;
+    const int tid = threadIdx.x;
+    const int d0  = tid * 8;
+    const bool do_inj = (inject_w != nullptr && out_post_f32 != nullptr);
+
+    uint4 nw[4];
+    uint4 iw[4][4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        nw[h] = __ldg(reinterpret_cast<const uint4*>(norm_w_p1 + h * D + d0));
+        if (do_inj) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                iw[j][h] = __ldg(reinterpret_cast<const uint4*>(
+                    inject_w + j * ModelConfig::HC_FLAT_DIM + h * D + d0));
+            }
+        }
+    }
+
+    __shared__ float s_red[4][8];
+    __shared__ float s_inv[4];
+
+    const int tok_cnt = min(TPB, M - m_base);
+    for (int tt = 0; tt < tok_cnt; ++tt) {
+        const int m = m_base + tt;
+        float4 y0 = make_float4(0,0,0,0), y1 = make_float4(0,0,0,0);
+        if (y_prev != nullptr) {
+            y0 = *reinterpret_cast<const float4*>(y_prev + static_cast<size_t>(m) * D + d0);
+            y1 = *reinterpret_cast<const float4*>(y_prev + static_cast<size_t>(m) * D + d0 + 4);
+        }
+        float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float4 v0h[4], v1h[4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float* s_ptr = streams + (static_cast<size_t>(m) * 4 + h) * D + d0;
+            float4 v0 = *reinterpret_cast<const float4*>(s_ptr);
+            float4 v1 = *reinterpret_cast<const float4*>(s_ptr + 4);
+            if (y_prev != nullptr) {
+                const float p = post_prev[m * 4 + h];
+                v0.x += p * y0.x; v0.y += p * y0.y; v0.z += p * y0.z; v0.w += p * y0.w;
+                v1.x += p * y1.x; v1.y += p * y1.y; v1.z += p * y1.z; v1.w += p * y1.w;
+                *reinterpret_cast<float4*>(s_ptr)     = v0;
+                *reinterpret_cast<float4*>(s_ptr + 4) = v1;
+            }
+            v0h[h] = v0; v1h[h] = v1;
+            float sq = v0.x*v0.x + v0.y*v0.y + v0.z*v0.z + v0.w*v0.w
+                     + v1.x*v1.x + v1.y*v1.y + v1.z*v1.z + v1.w*v1.w;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+            if ((tid & 31) == 0) s_red[h][tid >> 5] = sq;
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const int h = tid >> 3;
+            const int w = tid & 7;
+            float val = s_red[h][w];
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, off, 8);
+            if (w == 0) s_inv[h] = rsqrtf(val / float(D) + ModelConfig::RMS_NORM_EPS);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float inv = s_inv[h];
+            const uint4 wv = nw[h];
+            const half2 w0 = *reinterpret_cast<const half2*>(&wv.x);
+            const half2 w1 = *reinterpret_cast<const half2*>(&wv.y);
+            const half2 w2 = *reinterpret_cast<const half2*>(&wv.z);
+            const half2 w3 = *reinterpret_cast<const half2*>(&wv.w);
+            const float4 v0 = v0h[h];
+            const float4 v1 = v1h[h];
+            half2 h0 = __floats2half2_rn(v0.x * inv * __low2float(w0), v0.y * inv * __high2float(w0));
+            half2 h1 = __floats2half2_rn(v0.z * inv * __low2float(w1), v0.w * inv * __high2float(w1));
+            half2 h2 = __floats2half2_rn(v1.x * inv * __low2float(w2), v1.y * inv * __high2float(w2));
+            half2 h3 = __floats2half2_rn(v1.z * inv * __low2float(w3), v1.w * inv * __high2float(w3));
+            uint4 hv;
+            hv.x = *reinterpret_cast<const uint32_t*>(&h0);
+            hv.y = *reinterpret_cast<const uint32_t*>(&h1);
+            hv.z = *reinterpret_cast<const uint32_t*>(&h2);
+            hv.w = *reinterpret_cast<const uint32_t*>(&h3);
+            *reinterpret_cast<uint4*>(normed_f16 + (static_cast<size_t>(m) * 4 + h) * D + d0) = hv;
+            if (do_inj) {
+                const float2 f0 = __half22float2(h0);
+                const float2 f1 = __half22float2(h1);
+                const float2 f2 = __half22float2(h2);
+                const float2 f3 = __half22float2(h3);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint4 iv = iw[j][h];
+                    const float2 i0 = __half22float2(*reinterpret_cast<const half2*>(&iv.x));
+                    const float2 i1 = __half22float2(*reinterpret_cast<const half2*>(&iv.y));
+                    const float2 i2 = __half22float2(*reinterpret_cast<const half2*>(&iv.z));
+                    const float2 i3 = __half22float2(*reinterpret_cast<const half2*>(&iv.w));
+                    inj_acc[j] = fmaf(f0.x, i0.x, fmaf(f0.y, i0.y, fmaf(f1.x, i1.x, fmaf(f1.y, i1.y,
+                                 fmaf(f2.x, i2.x, fmaf(f2.y, i2.y, fmaf(f3.x, i3.x, fmaf(f3.y, i3.y, inj_acc[j]))))))));
+                }
+            }
+        }
+        if (do_inj) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float v = inj_acc[j];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+                if ((tid & 31) == 0) s_red[j][tid >> 5] = v;
+            }
+            __syncthreads();
+            if (tid < 4) {
+                float tot = s_red[tid][0] + s_red[tid][1] + s_red[tid][2] + s_red[tid][3]
+                          + s_red[tid][4] + s_red[tid][5] + s_red[tid][6] + s_red[tid][7];
+                out_post_f32[m * 4 + tid] = tot;
+            }
+            __syncthreads();
+        }
+    }
+}
+
 void launch_gated_residual_mix(
     float* streams_f32,
     const GatedResidualWeights& gr,
@@ -1448,6 +1582,14 @@ void launch_gated_residual_mix(
     auto*  t_f16      = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_RANK);
 
     const bool use_i8 = (gr.down_i8 != nullptr && gr.up_i8 != nullptr);
+    static const bool diag_prof_hc = (std::getenv("HF_DIAG_PROFILE_HC") != nullptr);
+    const bool do_prof_hc = diag_prof_hc && M >= 1024;
+    cudaEvent_t he0 = nullptr, he1 = nullptr, he2 = nullptr, he3 = nullptr, he4 = nullptr;
+    if (do_prof_hc) {
+        cudaEventCreate(&he0); cudaEventCreate(&he1); cudaEventCreate(&he2);
+        cudaEventCreate(&he3); cudaEventCreate(&he4);
+        cudaEventRecord(he0, stream);
+    }
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
     const int max_mma_m = use_i8 ? 16 : 8;
 #else
@@ -1473,6 +1615,7 @@ void launch_gated_residual_mix(
             streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1, normed_f32, normed_f16, M);
     }
 
+    if (do_prof_hc) cudaEventRecord(he1, stream);
     if (M == 1) {
         const int down_rows = gr.has_inject ? (ModelConfig::HC_RANK + 4) : ModelConfig::HC_RANK;
         if (use_i8) {
@@ -1552,7 +1695,7 @@ void launch_gated_residual_mix(
         half* tmp_w_f16 = use_i8 ? sb.alloc_typed<half>(W_ELEMS) : nullptr;
 
         const half* down_ptr = gr.down;
-        if (use_i8) {
+        if (use_i8 && gr.down == nullptr) {
             constexpr int VEC8 = W_ELEMS / 8;
             dequant_i8_grouped_to_f16_kernel<<<(VEC8 + 255) / 256, 256, 0, stream>>>(
                 gr.down_i8, gr.down_scale, tmp_w_f16, VEC8, ModelConfig::HIDDEN_SIZE / 8);
@@ -1568,13 +1711,15 @@ void launch_gated_residual_mix(
                      t_f16, CUDA_R_16F, ModelConfig::HC_RANK,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
+        if (do_prof_hc) cudaEventRecord(he2, stream);
         int n_t = M * ModelConfig::HC_RANK;
         gr_silu_f16_inplace_kernel<<<(n_t + 255) / 256, 256, 0, stream>>>(t_f16, n_t);
+        if (do_prof_hc) cudaEventRecord(he3, stream);
 
         // gr.inject + 2*sigmoid(x/4) already fused into gr_apply_rmsnorm_inject_4h_kernel above!
 
         const half* up_ptr = gr.up;
-        if (use_i8) {
+        if (use_i8 && gr.up == nullptr) {
             constexpr int VEC8 = W_ELEMS / 8;
             dequant_i8_grouped_to_f16_kernel<<<(VEC8 + 255) / 256, 256, 0, stream>>>(
                 gr.up_i8, gr.up_scale, tmp_w_f16, VEC8, ModelConfig::HC_RANK / 8);
@@ -1592,7 +1737,24 @@ void launch_gated_residual_mix(
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
         int n_vec8 = M * (ModelConfig::HIDDEN_SIZE / 8);
+        if (do_prof_hc) cudaEventRecord(he4, stream);
         gr_sigmoid_mean_vec4_f16_kernel<<<(n_vec8 + 255) / 256, 256, 0, stream>>>(up_f16, normed_f16, out_mixed_f16, M);
+        if (do_prof_hc) {
+            cudaEvent_t he5 = nullptr;
+            cudaEventCreate(&he5);
+            cudaEventRecord(he5, stream);
+            cudaEventSynchronize(he5);
+            float a=0,b=0,c=0,d=0,e=0;
+            cudaEventElapsedTime(&a, he0, he1);
+            cudaEventElapsedTime(&b, he1, he2);
+            cudaEventElapsedTime(&c, he2, he3);
+            cudaEventElapsedTime(&d, he3, he4);
+            cudaEventElapsedTime(&e, he4, he5);
+            std::fprintf(stderr, "[HC-PROF M=%d] norm=%.2fms down_gemm=%.2fms silu=%.2fms up_gemm=%.2fms sigmoid_mean=%.2fms tot=%.2fms\n",
+                         M, a, b, c, d, e, a+b+c+d+e);
+            cudaEventDestroy(he0); cudaEventDestroy(he1); cudaEventDestroy(he2);
+            cudaEventDestroy(he3); cudaEventDestroy(he4); cudaEventDestroy(he5);
+        }
     }
 
     HF_CUDA_CHECK(cudaPeekAtLastError());

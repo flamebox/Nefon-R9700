@@ -19,6 +19,12 @@ struct Exl3Linear {
     int in_features = 0;
     int out_features = 0;
     int bits = 4;                      // 4 (routed MoE / MTP) or 6 (GDN / QSA / shared / lm_head)
+    // Dense fallback for unusual EXL3 bitrates (e.g. 5-bit MTP fc_hidden/fc_embedding in
+    // Swift-Heretic 4.08bpw): effective row-major [out_features, in_features] FP16 matrix
+    // with the output-side WHT-128 + svh already folded in. Input side still goes through
+    // launch_wht128_in_f16(x, suh) exactly like the native trellis kernels.
+    const half* w_eff_f16 = nullptr;
+    int dense_min_m = 0;               // 0 = never forced; 1 = use dense for all M (5-bit MTP); 32 = prefill only
 };
 
 struct GatedResidualWeights {

@@ -389,14 +389,25 @@ __device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv(
         return (lo & ~m) | (hi_v & m);
     };
 #if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
-    const int hi = lane >> 4;
-    const uint32_t s0_lo = hi ? a2 : a0;
-    const uint32_t s0_hi = hi ? a3 : a1;
-    uint32_t r0 = __shfl(s0_lo, base | 0, 32), r1 = __shfl(s0_lo, base | 1, 32);
-    uint32_t r2 = __shfl(s0_lo, base | 2, 32), r3 = __shfl(s0_lo, base | 3, 32);
-    uint32_t h0 = __shfl(s0_hi, base | 0, 32), h1 = __shfl(s0_hi, base | 1, 32);
-    uint32_t h2 = __shfl(s0_hi, base | 2, 32), h3 = __shfl(s0_hi, base | 3, 32);
-    uint4 u = make_uint4(sel(r0, h0), sel(r1, h1), sel(r2, h2), sel(r3, h3));
+    // GFX12 WMMA operand A uses 8 halfs/lane: lane (l16, hi) holds row l16,
+    // k-half hi (k = 8*hi .. 8*hi+7). Fetch all four Ampere fragment words
+    // from the four source lanes first, then select in the *destination* lane
+    // (selecting before __shfl reads the source lane's predicate, not ours).
+    const int hi     = lane >> 4;
+    const int row_hi = l16 >> 3;
+    uint32_t a0_0 = __shfl(a0, base | 0, 32), a0_1 = __shfl(a0, base | 1, 32);
+    uint32_t a0_2 = __shfl(a0, base | 2, 32), a0_3 = __shfl(a0, base | 3, 32);
+    uint32_t a1_0 = __shfl(a1, base | 0, 32), a1_1 = __shfl(a1, base | 1, 32);
+    uint32_t a1_2 = __shfl(a1, base | 2, 32), a1_3 = __shfl(a1, base | 3, 32);
+    uint32_t a2_0 = __shfl(a2, base | 0, 32), a2_1 = __shfl(a2, base | 1, 32);
+    uint32_t a2_2 = __shfl(a2, base | 2, 32), a2_3 = __shfl(a2, base | 3, 32);
+    uint32_t a3_0 = __shfl(a3, base | 0, 32), a3_1 = __shfl(a3, base | 1, 32);
+    uint32_t a3_2 = __shfl(a3, base | 2, 32), a3_3 = __shfl(a3, base | 3, 32);
+    uint32_t k0 = hi ? (row_hi ? a3_0 : a2_0) : (row_hi ? a1_0 : a0_0);
+    uint32_t k1 = hi ? (row_hi ? a3_1 : a2_1) : (row_hi ? a1_1 : a0_1);
+    uint32_t k2 = hi ? (row_hi ? a3_2 : a2_2) : (row_hi ? a1_2 : a0_2);
+    uint32_t k3 = hi ? (row_hi ? a3_3 : a2_3) : (row_hi ? a1_3 : a0_3);
+    uint4 u = make_uint4(k0, k1, k2, k3);
     return __builtin_bit_cast(wmma_hv_t, u);
 #else
     uint32_t r0 = __shfl(a0, base | 0, 32), r1 = __shfl(a0, base | 1, 32);
@@ -428,17 +439,11 @@ __device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv_lds(
     s_w[wr + 8][wc]     = a1;
     s_w[wr][wc + 4]     = a2;
     s_w[wr + 8][wc + 4] = a3;
-#if defined(NEFON_HIP_WMMA_GFX11)
+    // Same-wave LDS handoff: wait for our LDS stores, then read another lane's
+    // row. No CTA-wide barrier here: several callers have early-return warps.
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#else
-    __syncthreads();
-#endif
     const wmma_hv_t res = ld_wmma_hv(&s_w[l16][0], hi);
-#if defined(NEFON_HIP_WMMA_GFX11)
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#else
-    __syncthreads();
-#endif
     return res;
 }
 
@@ -455,11 +460,7 @@ __device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv_lds_pp(
     s_w[wr + 8][wc]     = a1;
     s_w[wr][wc + 4]     = a2;
     s_w[wr + 8][wc + 4] = a3;
-#if defined(NEFON_HIP_WMMA_GFX11)
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-#else
-    __syncthreads();
-#endif
     return ld_wmma_hv(&s_w[l16][0], hi);
 }
 
@@ -473,11 +474,18 @@ __device__ __forceinline__ wmma_hv_t mma_b8_to_wmma_hv(uint32_t b0, uint32_t b1,
     asm volatile("" : "+v"(m));
 #endif
 #if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
+    // GFX12 WMMA operand B: lane (l16, hi) holds row l16, k-half hi. Fetch both
+    // Ampere B halves from each source lane, then select/mask in our lane.
     const int hi = lane >> 4;
-    const uint32_t s = hi ? b1 : b0;
-    uint32_t r0 = __shfl(s, base | 0, 32), r1 = __shfl(s, base | 1, 32);
-    uint32_t r2 = __shfl(s, base | 2, 32), r3 = __shfl(s, base | 3, 32);
-    uint4 u = make_uint4(r0 & m, r1 & m, r2 & m, r3 & m);
+    uint32_t b0_0 = __shfl(b0, base | 0, 32), b0_1 = __shfl(b0, base | 1, 32);
+    uint32_t b0_2 = __shfl(b0, base | 2, 32), b0_3 = __shfl(b0, base | 3, 32);
+    uint32_t b1_0 = __shfl(b1, base | 0, 32), b1_1 = __shfl(b1, base | 1, 32);
+    uint32_t b1_2 = __shfl(b1, base | 2, 32), b1_3 = __shfl(b1, base | 3, 32);
+    uint32_t k0 = hi ? b1_0 : b0_0;
+    uint32_t k1 = hi ? b1_1 : b0_1;
+    uint32_t k2 = hi ? b1_2 : b0_2;
+    uint32_t k3 = hi ? b1_3 : b0_3;
+    uint4 u = make_uint4(k0 & m, k1 & m, k2 & m, k3 & m);
     return __builtin_bit_cast(wmma_hv_t, u);
 #else
     uint32_t r0 = __shfl(b0, base | 0, 32), r1 = __shfl(b0, base | 1, 32);

@@ -385,48 +385,83 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
 
             // NEFON_VISION_DEBUG=1: per-attachment breakdown of the visual time.
             const bool vdbg = std::getenv("NEFON_VISION_DEBUG") != nullptr;
-            const auto td0 = std::chrono::steady_clock::now();
-            VideoClip clip;
-            if (kind == VisualKind::Image) {
-                clip.kind = VisualKind::Image;
-                clip.source = source;
-                clip.frames.push_back(load_image(source, dopts, pcfg));
-            } else {
-                clip = decode_video(source, dopts, pcfg);
-            }
-            const auto td1 = std::chrono::steady_clock::now();
-            const auto pp = preprocess_clip(clip, pcfg);
-            const auto plan = plan_visual_tokens(clip, pcfg);
-            const auto td2 = std::chrono::steady_clock::now();
-            if (vdbg) {
-                std::fprintf(stderr, "[Vision] %s: decode %.0f ms, preprocess+plan %.0f ms, %d frames %dx%d\n",
-                             kind == VisualKind::Image ? "image" : "video",
-                             std::chrono::duration<double, std::milli>(td1 - td0).count(),
-                             std::chrono::duration<double, std::milli>(td2 - td1).count(),
-                             static_cast<int>(clip.frames.size()), pp.width, pp.height);
-            }
+
+            // Cache key includes everything that affects the preprocessing/embedding.
+            std::string cache_key;
+            cache_key.reserve(source.size() + 96);
+            cache_key += (kind == VisualKind::Image) ? "image|" : "video|";
+            cache_key += std::to_string(dopts.max_pixels) + "|" +
+                         std::to_string(dopts.min_pixels) + "|" +
+                         std::to_string(dopts.video_target_side) + "|" +
+                         std::to_string(dopts.sample_fps) + "|";
+            cache_key += source;
+
+            std::shared_ptr<const CachedVisual> cached;
             {
+                std::lock_guard<std::mutex> lk(visual_cache_mtx_);
+                auto it = visual_cache_.find(cache_key);
+                if (it != visual_cache_.end()) cached = it->second;
+            }
+
+            const auto td0 = std::chrono::steady_clock::now();
+            if (!cached) {
+                VideoClip clip;
+                if (kind == VisualKind::Image) {
+                    clip.kind = VisualKind::Image;
+                    clip.source = source;
+                    clip.frames.push_back(load_image(source, dopts, pcfg));
+                } else {
+                    clip = decode_video(source, dopts, pcfg);
+                }
+                const auto td1 = std::chrono::steady_clock::now();
+                const auto pp = preprocess_clip(clip, pcfg);
+                auto plan = plan_visual_tokens(clip, pcfg);
+                const auto td2 = std::chrono::steady_clock::now();
+                if (vdbg) {
+                    std::fprintf(stderr, "[Vision] %s: decode %.0f ms, preprocess+plan %.0f ms, %d frames %dx%d\n",
+                                 kind == VisualKind::Image ? "image" : "video",
+                                 std::chrono::duration<double, std::milli>(td1 - td0).count(),
+                                 std::chrono::duration<double, std::milli>(td2 - td1).count(),
+                                 static_cast<int>(clip.frames.size()), pp.width, pp.height);
+                }
                 VisualGrid g;
                 g.groups = (kind == VisualKind::Image) ? 1 : pp.temporal_patches;
                 g.height = pp.height / (pcfg.patch_size * pcfg.merge_size);
                 g.width = pp.width / (pcfg.patch_size * pcfg.merge_size);
-                out_grids.push_back(g);
-            }
-            auto rows = vision_->embed(pp);
+                auto rows = vision_->embed(pp);
 
-            // Sanity: rows must equal pads * HIDDEN before we splice them in.
-            const int pads = (kind == VisualKind::Image) ? plan.n_image_pads : plan.n_video_pads;
-            if (static_cast<int>(rows.size()) != pads * static_cast<int>(H)) {
-                throw std::runtime_error("vision embedding row/pad count mismatch (" +
-                                         std::to_string(rows.size()) + " vs " +
-                                         std::to_string(pads) + "*" + std::to_string(H) + ")");
+                // Sanity: rows must equal pads * HIDDEN before we splice them in.
+                const int pads = (kind == VisualKind::Image) ? plan.n_image_pads : plan.n_video_pads;
+                if (static_cast<int>(rows.size()) != pads * static_cast<int>(H)) {
+                    throw std::runtime_error("vision embedding row/pad count mismatch (" +
+                                             std::to_string(rows.size()) + " vs " +
+                                             std::to_string(pads) + "*" + std::to_string(H) + ")");
+                }
+                auto entry = std::make_shared<CachedVisual>();
+                entry->plan = std::move(plan);
+                entry->grid = g;
+                entry->rows = std::move(rows);
+                cached = entry;
+                {
+                    std::lock_guard<std::mutex> lk(visual_cache_mtx_);
+                    if (visual_cache_.size() >= 32) visual_cache_.clear();
+                    visual_cache_[cache_key] = entry;
+                }
+            } else if (vdbg) {
+                std::fprintf(stderr, "[Vision] %s: cache hit (%.0f ms to reuse %zu rows)\n",
+                             kind == VisualKind::Image ? "image" : "video",
+                             std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - td0).count(),
+                             cached->rows.size() / H);
             }
-            out_rows.insert(out_rows.end(), rows.begin(), rows.end());
+
+            out_grids.push_back(cached->grid);
+            out_rows.insert(out_rows.end(), cached->rows.begin(), cached->rows.end());
 
             // Replace the block with an explicit visual placeholder marker so
             // the chat encoder tokenizes ONLY vision control tokens as special
             // while keeping adjacent user text safe (allow_special=false).
-            part = {{"type", "nefon_visual_placeholder"}, {"text", build_visual_placeholder(att, plan)}};
+            part = {{"type", "nefon_visual_placeholder"}, {"text", build_visual_placeholder(att, cached->plan)}};
         }
     }
     return any;

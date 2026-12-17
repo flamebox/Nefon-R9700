@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -102,6 +103,16 @@ private:
     Qwen4ChatEncoder chat_;
     ServerConfig cfg_;
     std::unique_ptr<VisionTower> vision_;
+    // Visual embeddings are deterministic for a given source + resize/temporal options.
+    // Chat clients resend the full message history (including image blocks) every turn,
+    // so cache the embedded rows to avoid re-decoding/re-embedding every historical image.
+    struct CachedVisual {
+        VisualTokenPlan plan;
+        VisualGrid grid;
+        std::vector<float> rows;
+    };
+    mutable std::mutex visual_cache_mtx_;
+    mutable std::unordered_map<std::string, std::shared_ptr<const CachedVisual>> visual_cache_;
     std::mutex gen_mtx_;
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};

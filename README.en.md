@@ -47,6 +47,52 @@ Test prompt is a random 7702-token prompt with `max_tokens=2`. Prefill time is r
 | QSA stage in 4096 chunk | ~163 ms | ~144 ms | 10 QSA layers |
 | Warm multi-turn cached prefix | — | ~47 ms to restore 7702 tokens | second turn with full history |
 
+### Detailed BetterBench results (210 W R9700)
+
+Measured on an **AMD Radeon AI PRO R9700 (gfx1201, 32 GB) limited to 210 W** with BetterBench 0.6.0 (model `Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw`, single-stream batch=1, 20 passes/category, temperature 0.7, cold prefix cache, 1,048,576-token context).
+
+Summary: combined decode **199.4 t/s**, combined ITL 1% low **64.3 t/s**, combined TTFT p50 **52 ms**, 64K prefill **4,966 t/s**.
+
+#### Decode (by category, single stream)
+
+| Category | passes | TTFT p50 (ms) | TTFT p99 (ms) | ITL 1% low (t/s) | ITL med (t/s) | ITL 99% high (t/s) | decode med (t/s) | ±IQR | CV |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| chat | 20 | 53.6 | 55.3† | 65.5 | 62,930.7 | 150,163.7 | 173.4 | 28.5 | 11.2% |
+| code | 20 | 50.5 | 52.5† | 64.1 | 68,112.9 | 149,925.0 | 212.5 | 27.1 | 9.8% |
+| file edit | 20 | 56.4 | 66.7† | 63.9 | 70,072.2 | 160,238.2 | 227.3 | 35.6 | 9.3% |
+| json | 20 | 51.0 | 53.8† | 65.7 | 68,301.4 | 153,052.7 | 235.0 | 28.0 | 7.2% |
+| math | 20 | 47.4 | 55.2† | 62.3 | 69,730.1 | 160,487.9 | 225.5 | 16.0 | 6.6% |
+| prose | 20 | 48.7 | 51.0† | 64.9 | 112.3 | 151,722.0 | 153.8 | 16.2 | 5.5% |
+| reasoning | 20 | 50.7 | 54.2† | 63.0 | 55,987.9 | 152,462.3 | 172.6 | 42.4 | 13.4% |
+| summarization | 20 | 56.4 | 67.3† | 64.5 | 66,929.9 | 147,483.5 | 201.2 | 17.2 | 6.8% |
+
+> † marks under-sampled percentiles (BetterBench's `n · tail ≥ 5` gate). ITL low/med/high are instantaneous token-rate percentiles.
+
+#### Decode (reasoning/answer split, TTFA = time to first answer token)
+
+| Category | runs w/ split | reasoning share (est) | TTFA p50 (ms) | never reached answer |
+| :--- | ---: | ---: | ---: | ---: |
+| chat | 20/20 | 97% | — | 18/20 |
+| code | 20/20 | 67% | 925.0 | 7/20 |
+| file edit | 20/20 | 94% | 584.4 | 10/20 |
+| json | 20/20 | 46% | 215.3 | 5/20 |
+| math | 20/20 | 64% | 786.0 | 2/20 |
+| prose | 20/20 | 74% | 636.5 | 10/20 |
+| reasoning | 20/20 | 85% | 495.8 | 9/20 |
+| summarization | 20/20 | 23% | 166.3 | 1/20 |
+
+#### Prefill (cold prefix cache, by input depth)
+
+| Target depth (tokens) | Actual prompt tok median | TTFT p50 (ms) | PP 1% low (t/s) | PP median (t/s) | PP 99% high (t/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 | 1,526 | 245.2 | 6,140.6† | 6,202.5 | 6,239.2† |
+| 8,000 | 5,904 | 1,031.6 | 5,561.1† | 5,746.6 | 5,765.7† |
+| 16,000 | 11,812 | 2,189.9 | 5,377.8† | 5,398.7 | 5,411.4† |
+| 32,000 | 23,560 | 4,579.0 | 5,113.4† | 5,155.9 | 5,161.3† |
+| 64,000 | 47,026 | 9,468.1 | 4,941.5† | 4,965.7 | 4,979.1† |
+
+> BetterBench note: 112/160 runs (70%) hit `max_tokens`; on a thinking model a truncated run mostly measures the reasoning phase. Results are only comparable within the same corpus version.
+
 The decode path is untouched. Three greedy prompts (short, medium, 4.8K) produce token-identical output before and after. On the 4.8K sparse prompt, upstream already has tiny run-to-run nondeterminism caused by union hash table ordering.
 
 ## What changed

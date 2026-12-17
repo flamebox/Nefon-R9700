@@ -115,6 +115,9 @@ public:
                                        std::vector<float> rows);
     void clear_visual_embedding_override();
     bool has_visual_embedding_override() const { return !visual_override_rows_.empty(); }
+    // Advance the override row cursor past the visual pads contained in the first `n`
+    // tokens of `tokens`. Used when a prefix-ring restore skips their forward pass.
+    void advance_visual_override_tokens(const int64_t* tokens, int n);
 
     // Raw table accessors for zero-repack loader
     int16_t* ngram_table_ptr() { return static_cast<int16_t*>(ngram_region_.ptr); }

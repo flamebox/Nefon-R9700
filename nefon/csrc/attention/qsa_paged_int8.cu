@@ -98,7 +98,7 @@ __device__ QsaRopeOverride g_qsa_rope_ov = {nullptr, 0, 0};
 // RoPE position of rotary pair `pair` for the token stored at KV slot `slot`.
 __device__ __forceinline__ float qsa_rope_pos(int pair, int slot) {
     const QsaRopeOverride& ov = g_qsa_rope_ov;
-    if (ov.table != nullptr && slot < ov.count) {
+    if (ov.table != nullptr && slot >= 0 && slot < ov.count) {
         return static_cast<float>(ov.table[static_cast<size_t>(slot) * 3 + (pair % 3)]);
     }
     return static_cast<float>(slot + ov.delta);

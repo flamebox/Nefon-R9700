@@ -232,16 +232,32 @@ struct ToolChoiceForce {
 struct VisualOverrideGuard {
     HyperFoldEngine& eng;
     bool active = false;
+    bool mrope_active = false;
+    bool decode_delta_set = false;
     explicit VisualOverrideGuard(HyperFoldEngine& e) : eng(e) {}
-    void arm() { active = true; }
+    void arm() { active = true; mrope_active = true; }
+    // Called after prefill: drop the embedding-row override (decode never consumes
+    // ViT rows) and switch MRoPE to decode mode (table off, delta kept) so generated
+    // backbone tokens continue at slot + (max(pos3)+1 - prompt_len).
     void clear() {
         if (active) {
             eng.clear_visual_embedding_override();
-            eng.clear_mrope_positions();
             active = false;
         }
+        if (mrope_active && !decode_delta_set) {
+            eng.enter_mrope_decode();
+            decode_delta_set = true;
+        }
     }
-    ~VisualOverrideGuard() { clear(); }
+    ~VisualOverrideGuard() {
+        try {
+            clear();
+            if (mrope_active) {
+                eng.clear_mrope_positions();
+                mrope_active = false;
+            }
+        } catch (...) {}
+    }
 };
 
 // A request carries image/video blocks but this server has no vision tower.
@@ -324,7 +340,8 @@ std::string visual_ms_tag(bool has_visuals, double visual_ms) {
 bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
                                        nlohmann::json& out_messages,
                                        std::vector<float>& out_rows,
-                                       std::vector<VisualGrid>& out_grids) const {
+                                       std::vector<VisualGrid>& out_grids,
+                                       std::vector<VisualAttachmentKey>& out_keys) const {
     if (!messages.is_array() || !vision_ || !vision_->loaded()) return false;
 
     VideoDecodeOptions dopts; // defaults: 16 frames, 60 s decode timeout
@@ -400,7 +417,12 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
             {
                 std::lock_guard<std::mutex> lk(visual_cache_mtx_);
                 auto it = visual_cache_.find(cache_key);
-                if (it != visual_cache_.end()) cached = it->second;
+                if (it != visual_cache_.end()) {
+                    cached = it->second;
+                    auto oit = std::find(visual_cache_order_.begin(), visual_cache_order_.end(), cache_key);
+                    if (oit != visual_cache_order_.end()) visual_cache_order_.erase(oit);
+                    visual_cache_order_.push_back(cache_key);
+                }
             }
 
             const auto td0 = std::chrono::steady_clock::now();
@@ -438,14 +460,35 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
                                              std::to_string(pads) + "*" + std::to_string(H) + ")");
                 }
                 auto entry = std::make_shared<CachedVisual>();
+                // Content identity of this attachment: digest of the exact ViT rows we
+                // inject plus the grid layout that defines its MRoPE positions. This is
+                // what keeps cached KV for a prompt with identical pad tokens but a
+                // different image from ever colliding.
+                const int32_t meta[6] = {
+                    static_cast<int32_t>(kind == VisualKind::Image ? 1 : 2),
+                    plan.n_image_pads, plan.n_video_pads,
+                    g.groups, g.height, g.width
+                };
+                const Hash128 content = blake3_128_bytes(rows.data(), rows.size() * sizeof(float));
+                const Hash128 meta_h = blake3_128_bytes(meta, sizeof(meta));
+                entry->digest = blake3_128_mix_visual(content, meta_h);
+                if (entry->digest.is_zero()) entry->digest.lo = 1; // reserve zero for "no marker"
                 entry->plan = std::move(plan);
                 entry->grid = g;
                 entry->rows = std::move(rows);
                 cached = entry;
                 {
                     std::lock_guard<std::mutex> lk(visual_cache_mtx_);
-                    if (visual_cache_.size() >= 32) visual_cache_.clear();
+                    const size_t cache_cap = static_cast<size_t>(std::max(64, cfg_.vision_max_attachments));
+                    auto oit = std::find(visual_cache_order_.begin(), visual_cache_order_.end(), cache_key);
+                    if (oit != visual_cache_order_.end()) visual_cache_order_.erase(oit);
+                    visual_cache_order_.push_back(cache_key);
                     visual_cache_[cache_key] = entry;
+                    while (visual_cache_.size() > cache_cap && !visual_cache_order_.empty()) {
+                        const std::string victim = visual_cache_order_.front();
+                        visual_cache_order_.pop_front();
+                        if (victim != cache_key) visual_cache_.erase(victim);
+                    }
                 }
             } else if (vdbg) {
                 std::fprintf(stderr, "[Vision] %s: cache hit (%.0f ms to reuse %zu rows)\n",
@@ -457,6 +500,9 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
 
             out_grids.push_back(cached->grid);
             out_rows.insert(out_rows.end(), cached->rows.begin(), cached->rows.end());
+            out_keys.push_back(VisualAttachmentKey{
+                (kind == VisualKind::Image) ? cached->plan.n_image_pads : cached->plan.n_video_pads,
+                cached->digest});
 
             // Replace the block with an explicit visual placeholder marker so
             // the chat encoder tokenizes ONLY vision control tokens as special
@@ -469,7 +515,8 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
 
 void OpenAiHttpServer::apply_visual_override(const std::vector<int64_t>& prompt_ids,
                                              const std::vector<float>& visual_rows,
-                                             const std::vector<VisualGrid>& grids) const {
+                                             const std::vector<VisualGrid>& grids,
+                                             const std::vector<VisualAttachmentKey>& keys) const {
     if (!vision_ || !vision_->loaded()) {
         throw std::runtime_error("apply_visual_override called without loaded vision tower");
     }
@@ -479,10 +526,11 @@ void OpenAiHttpServer::apply_visual_override(const std::vector<int64_t>& prompt_
     // Count pad tokens to validate the embedding row count. Pads are matched by
     // TOKEN ID inside the DMA (not by position), so chunked prefill can't desync
     // them; rows are consumed in order via a persistent cursor.
-    size_t pads = 0;
+    std::vector<int> pad_pos;
     for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        if (prompt_ids[i] == image_pad || prompt_ids[i] == video_pad) ++pads;
+        if (prompt_ids[i] == image_pad || prompt_ids[i] == video_pad) pad_pos.push_back(static_cast<int>(i));
     }
+    const size_t pads = pad_pos.size();
     if (pads * H != visual_rows.size()) {
         throw std::runtime_error("visual pad/embedding count mismatch: " +
                                  std::to_string(pads) + " pads vs " +
@@ -493,7 +541,29 @@ void OpenAiHttpServer::apply_visual_override(const std::vector<int64_t>& prompt_
     if (!build_mrope_positions(prompt_ids, image_pad, video_pad, grids, pos3))
         throw std::runtime_error("visual pad/grid layout mismatch (" + std::to_string(prompt_ids.size()) +
                                  " prompt tokens, " + std::to_string(grids.size()) + " visual grids)");
+    // Map each attachment's pad count onto its prompt token span so its content digest
+    // is folded into exactly the prefix-ring blocks that carry its pad tokens.
+    std::vector<VisualMarker> markers;
+    markers.reserve(keys.size());
+    size_t used = 0;
+    for (const auto& k : keys) {
+        if (k.pads <= 0) continue;
+        if (used + static_cast<size_t>(k.pads) > pads) {
+            throw std::runtime_error("visual attachment pad count exceeds prompt pads (" +
+                                     std::to_string(used + static_cast<size_t>(k.pads)) + " vs " +
+                                     std::to_string(pads) + ")");
+        }
+        markers.push_back(VisualMarker{
+            pad_pos[used], pad_pos[used + static_cast<size_t>(k.pads) - 1] + 1, k.digest});
+        used += static_cast<size_t>(k.pads);
+    }
+    if (used != pads) {
+        throw std::runtime_error("visual pad/attachment count mismatch: " +
+                                 std::to_string(used) + " keyed pads vs " +
+                                 std::to_string(pads) + " prompt pads");
+    }
     engine_.set_visual_embedding_override(image_pad, video_pad, visual_rows);
+    engine_.set_visual_markers(std::move(markers));
     engine_.set_mrope_positions(pos3);
 }
 
@@ -1309,6 +1379,7 @@ void OpenAiHttpServer::run() {
         bool start_in_think = true;
         std::vector<float> visual_rows;
         std::vector<VisualGrid> visual_grids;
+        std::vector<VisualAttachmentKey> visual_keys;
         bool has_visuals = false;
         double visual_ms = 0.0; // decode + vision-tower time of this request
         ToolChoiceSpec tool_choice;
@@ -1324,7 +1395,7 @@ void OpenAiHttpServer::run() {
             if (count_visual_blocks(body["messages"]) > 0) {
                 if (!vision_ || !vision_->loaded()) throw VisionUnavailable{};
                 const auto tv0 = std::chrono::steady_clock::now();
-                has_visuals = prepare_visuals(body["messages"], render_msgs, visual_rows, visual_grids);
+                has_visuals = prepare_visuals(body["messages"], render_msgs, visual_rows, visual_grids, visual_keys);
                 visual_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             }
             prompt_ids = chat_.render_tokens(render_msgs, tools, copts);
@@ -1386,7 +1457,7 @@ void OpenAiHttpServer::run() {
 
         const uint64_t rseq = ++req_count_;
         const std::string req_id = make_req_id(rseq);
-        const std::string call_prefix = "call_" + std::to_string(rseq) + "_";
+        const std::string call_prefix = "call_" + tool_call_id_epoch() + "_" + std::to_string(rseq) + "_";
         const int64_t created = static_cast<int64_t>(std::time(nullptr));
 
         if (!stream) {
@@ -1534,15 +1605,15 @@ void OpenAiHttpServer::run() {
                 VisualOverrideGuard vguard(engine_);
                 if (has_visuals && !visual_rows.empty()) {
                     vguard.arm(); // from here every exit path clears both engine overrides
-                    apply_visual_override(prompt_ids, visual_rows, visual_grids);
+                    apply_visual_override(prompt_ids, visual_rows, visual_grids, visual_keys);
                 }
                 CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
                 GuestScope guest(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                                  static_cast<int>(prompt_ids.size()) + max_tokens + 16);
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
-                    /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
-                    /*use_prefix_cache=*/!has_visuals,
+                    /*compute_logits=*/true, /*save_imprints=*/true,
+                    /*use_prefix_cache=*/true,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
                 vguard.clear();
                 telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
@@ -1719,6 +1790,7 @@ void OpenAiHttpServer::run() {
         auto sp_forced_ids = std::make_shared<std::vector<int64_t>>(std::move(forced_tool_ids));
         auto sp_visual_rows = std::make_shared<std::vector<float>>(std::move(visual_rows));
         auto sp_visual_grids = std::make_shared<std::vector<VisualGrid>>(std::move(visual_grids));
+        auto sp_visual_keys = std::make_shared<std::vector<VisualAttachmentKey>>(std::move(visual_keys));
         const bool has_visuals_stream = has_visuals;
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
@@ -2001,15 +2073,15 @@ void OpenAiHttpServer::run() {
                     VisualOverrideGuard vguard(engine_);
                     if (has_visuals_stream && !sp_visual_rows->empty()) {
                         vguard.arm(); // from here every exit path clears both engine overrides
-                        apply_visual_override(pids, *sp_visual_rows, *sp_visual_grids);
+                        apply_visual_override(pids, *sp_visual_rows, *sp_visual_grids, *sp_visual_keys);
                     }
                     CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
                     GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
                                      static_cast<int>(pids.size()) + max_tokens + 16);
                     const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
-                        /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
-                        /*use_prefix_cache=*/!has_visuals_stream,
+                        /*compute_logits=*/true, /*save_imprints=*/true,
+                        /*use_prefix_cache=*/true,
                         static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
                     vguard.clear();
                     telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
@@ -2318,6 +2390,7 @@ void OpenAiHttpServer::run() {
         bool prefill_forced_tool = false;
         std::vector<float> visual_rows;
         std::vector<VisualGrid> visual_grids;
+        std::vector<VisualAttachmentKey> visual_keys;
         nlohmann::json render_msgs;
         bool has_visuals = false;
         double visual_ms = 0.0; // decode + vision-tower time of this request
@@ -2328,7 +2401,7 @@ void OpenAiHttpServer::run() {
             if (count_visual_blocks(o_msgs) > 0) {
                 if (!vision_ || !vision_->loaded()) throw VisionUnavailable{};
                 const auto tv0 = std::chrono::steady_clock::now();
-                has_visuals = prepare_visuals(o_msgs, render_msgs, visual_rows, visual_grids);
+                has_visuals = prepare_visuals(o_msgs, render_msgs, visual_rows, visual_grids, visual_keys);
                 visual_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             }
             tool_choice = parse_tool_choice(body, tools, /*is_anthropic=*/true);
@@ -2388,7 +2461,7 @@ void OpenAiHttpServer::run() {
 
         const uint64_t rseq = ++req_count_;
         const std::string msg_id = make_anthropic_msg_id(rseq);
-        const std::string call_prefix = "toolu_hf_" + std::to_string(rseq) + "_";
+        const std::string call_prefix = "toolu_hf_" + tool_call_id_epoch() + "_" + std::to_string(rseq) + "_";
 
         if (!stream) {
             ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
@@ -2400,15 +2473,15 @@ void OpenAiHttpServer::run() {
                 VisualOverrideGuard vguard(engine_);
                 if (has_visuals && !visual_rows.empty()) {
                     vguard.arm(); // from here every exit path clears both engine overrides
-                    apply_visual_override(prompt_ids, visual_rows, visual_grids);
+                    apply_visual_override(prompt_ids, visual_rows, visual_grids, visual_keys);
                 }
                 CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
                 GuestScope guest(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                                  static_cast<int>(prompt_ids.size()) + max_tokens + 16);
                 const int restored = engine_.prefill_with_prefix_cache(
                     prompt_ids.data(), static_cast<int>(prompt_ids.size()),
-                    /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
-                    /*use_prefix_cache=*/!has_visuals,
+                    /*compute_logits=*/true, /*save_imprints=*/true,
+                    /*use_prefix_cache=*/true,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
                 vguard.clear();
                 telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
@@ -2591,6 +2664,7 @@ void OpenAiHttpServer::run() {
         auto sp_forced_ids = std::make_shared<std::vector<int64_t>>(std::move(forced_tool_ids));
         auto sp_visual_rows = std::make_shared<std::vector<float>>(std::move(visual_rows));
         auto sp_visual_grids = std::make_shared<std::vector<VisualGrid>>(std::move(visual_grids));
+        auto sp_visual_keys = std::make_shared<std::vector<VisualAttachmentKey>>(std::move(visual_keys));
         const bool has_visuals_stream = has_visuals;
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
@@ -2648,15 +2722,15 @@ void OpenAiHttpServer::run() {
                     VisualOverrideGuard vguard(engine_);
                     if (has_visuals_stream && !sp_visual_rows->empty()) {
                         vguard.arm(); // from here every exit path clears both engine overrides
-                        apply_visual_override(pids, *sp_visual_rows, *sp_visual_grids);
+                        apply_visual_override(pids, *sp_visual_rows, *sp_visual_grids, *sp_visual_keys);
                     }
                     CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
                     GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
                                      static_cast<int>(pids.size()) + max_tokens + 16);
                     const int restored = engine_.prefill_with_prefix_cache(
                         pids.data(), static_cast<int>(pids.size()),
-                        /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
-                        /*use_prefix_cache=*/!has_visuals_stream,
+                        /*compute_logits=*/true, /*save_imprints=*/true,
+                        /*use_prefix_cache=*/true,
                         static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
                     vguard.clear();
                     telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);

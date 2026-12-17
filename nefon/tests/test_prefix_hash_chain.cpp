@@ -25,7 +25,12 @@
 #include "prefix_ring_cache.cuh"
 
 using hf::Hash128;
+using hf::VisualHashCtx;
+using hf::VisualMarker;
+using hf::blake3_128_bytes;
 using hf::blake3_128_chain;
+using hf::blake3_128_chain_v;
+using hf::blake3_128_mix_visual;
 
 namespace {
 
@@ -175,6 +180,55 @@ int main(int argc, char** argv) {
         const Hash128 h_short = blake3_128_chain(Hash128{}, toks.data(), BLOCK - 1);
         const Hash128 h_long = blake3_128_chain(Hash128{}, toks.data(), BLOCK + 8);
         check(!same(h, h_short) && !same(h, h_long) && !same(h_short, h_long), "count is hashed (2047 / 2048 / 2056 differ)");
+    }
+
+    // 7. Visual markers fold attachment content into only the blocks overlapping their
+    //    pad span; text-only chains are bit-identical, later images never invalidate
+    //    earlier leaves, and same pad tokens with different images never collide.
+    {
+        const auto toks = make_tokens(4 * BLOCK, 31); // pad tokens are just token ids here
+        const auto base_chain = chain_all(toks, 4);
+
+        const VisualHashCtx empty{};
+        Hash128 hv{0, 0};
+        for (int b = 0; b < 4; ++b) {
+            hv = blake3_128_chain_v(hv, toks.data() + b * BLOCK, b * BLOCK, BLOCK, empty);
+        }
+        const bool text_identical = same(hv, base_chain[3]);
+        check(text_identical, "inactive visual ctx == plain blake3_128_chain (golden cache keys preserved)");
+
+        const Hash128 dA = blake3_128_bytes("image-A-rows", 12);
+        const Hash128 dB = blake3_128_bytes("image-B-rows", 12);
+        check(!same(dA, dB) && !dA.is_zero() && !dB.is_zero(), "distinct byte digests for distinct content");
+
+        // One attachment with pads in block 1, same tokens/span, two different digests.
+        const VisualMarker mA{BLOCK + 100, BLOCK + 300, dA};
+        const VisualMarker mB{BLOCK + 100, BLOCK + 300, dB};
+        const VisualHashCtx ctxA{&mA, 1};
+        const VisualHashCtx ctxB{&mB, 1};
+        std::vector<Hash128> hA, hB;
+        {
+            Hash128 a{0, 0}, b{0, 0};
+            for (int k = 0; k < 4; ++k) {
+                a = blake3_128_chain_v(a, toks.data() + k * BLOCK, k * BLOCK, BLOCK, ctxA);
+                b = blake3_128_chain_v(b, toks.data() + k * BLOCK, k * BLOCK, BLOCK, ctxB);
+                hA.push_back(a);
+                hB.push_back(b);
+            }
+        }
+        check(same(hA[0], base_chain[0]), "marker in block 1 leaves block 0 unchanged (text prefix keeps hitting)");
+        check(!same(hA[1], base_chain[1]) && !same(hA[2], base_chain[2]), "marker block + all later blocks are keyed by content");
+        check(!same(hA[3], hB[3]), "same pad tokens, different image -> different prefix hash");
+
+        // Adding a second, later attachment must not perturb a block before it.
+        const VisualMarker mC{3 * BLOCK + 50, 3 * BLOCK + 80, dB};
+        const VisualMarker two[2] = {mA, mC};
+        const VisualHashCtx ctxAC{two, 2};
+        const Hash128 ac2 = blake3_128_chain_v(hA[1], toks.data() + 2 * BLOCK, 2 * BLOCK, BLOCK, ctxAC);
+        check(same(ac2, hA[2]), "a later image does not change an earlier block's hash (stable incremental turns)");
+
+        const Hash128 mixed = blake3_128_mix_visual(hA[1], dA);
+        check(!same(mixed, hA[1]) && same(mixed, blake3_128_mix_visual(hA[1], dA)), "mix_visual is deterministic and non-identity");
     }
 
     std::printf("== prefix hash chain: %d passed, %d failed ==\n", g_pass, g_fail);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,7 +31,7 @@ struct ServerConfig {
     // placeholder tokens through a text-only model.
     bool vision_enabled = true;
     bool ngram_draft = true;                // --no-ngram-draft: prompt-lookup drafting off (bit-reproducible greedy)
-    int vision_max_attachments = 16;       // --vision-max-attachments (per request)
+    int vision_max_attachments = 64;       // --vision-max-attachments (per request)
     bool vision_allow_http = false;        // --vision-allow-http: ffmpeg fetches http(s) URLs (SSRF risk)
     bool vision_allow_local_files = false; // --vision-allow-local-files: ffmpeg opens host paths
     int64_t vision_max_pixels = 589824;     // --vision-max-pixels: image budget (Qwen-VL smart_resize), ~576 tokens
@@ -48,6 +49,15 @@ struct ServerConfig {
     int device_id = 0;                     // GPU device index for cudaSetDevice on worker threads
     bool web_fetch_enabled = false;        // --web-tools / --no-web-tools (opt-in by default)
     bool web_search_enabled = false;       // --web-tools / --web-search / --no-web-search (opt-in by default)
+};
+
+// Per-attachment fingerprint of one visual content block as rendered into the prompt:
+// its pad-token count and a digest of the injected ViT embedding rows (+ grid layout).
+// The engine folds these into the prefix-ring hash so cached KV is only reused when
+// the current prompt carries the exact same visual content.
+struct VisualAttachmentKey {
+    int pads = 0;
+    Hash128 digest{};
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).
@@ -87,7 +97,8 @@ private:
     bool prepare_visuals(const nlohmann::json& messages,
                          nlohmann::json& out_messages,
                          std::vector<float>& out_rows,
-                         std::vector<VisualGrid>& out_grids) const;
+                         std::vector<VisualGrid>& out_grids,
+                         std::vector<VisualAttachmentKey>& out_keys) const;
 
     // Scan rendered prompt IDs for <|image_pad|>/<|video_pad|> and register the
     // ViT embedding rows at those absolute positions via the engine override,
@@ -96,7 +107,8 @@ private:
     // Must be called under gen_mtx_, right before the prefill that consumes it.
     void apply_visual_override(const std::vector<int64_t>& prompt_ids,
                                const std::vector<float>& visual_rows,
-                               const std::vector<VisualGrid>& grids) const;
+                               const std::vector<VisualGrid>& grids,
+                               const std::vector<VisualAttachmentKey>& keys) const;
 
     HyperFoldEngine& engine_;
     const Qwen4Tokenizer& tok_;
@@ -110,9 +122,11 @@ private:
         VisualTokenPlan plan;
         VisualGrid grid;
         std::vector<float> rows;
+        Hash128 digest{}; // content digest of `rows` + grid, computed once per cached entry
     };
     mutable std::mutex visual_cache_mtx_;
     mutable std::unordered_map<std::string, std::shared_ptr<const CachedVisual>> visual_cache_;
+    mutable std::deque<std::string> visual_cache_order_; // LRU order, front = least recently used
     std::mutex gen_mtx_;
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};

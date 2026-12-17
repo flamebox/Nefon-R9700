@@ -1,12 +1,36 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <random>
 #include <string>
 
 #include "chat_encoder.hpp"
 #include "json.hpp"
 
 namespace hf {
+
+// Process-unique epoch component for generated tool-call ids. Client conversation
+// histories persist across server restarts, so ids that restart from call_1_0 every
+// process collide with tool calls already stored in the history and trip the
+// client's canonical-history duplicate tool call identity check.
+inline const std::string& tool_call_id_epoch() {
+    static const std::string epoch = []() {
+        std::random_device rd;
+        const uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        const uint64_t t = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+        char buf[40];
+        std::snprintf(buf, sizeof(buf), "%llx%llx",
+                      static_cast<unsigned long long>(t & 0xFFFFFFFFFFFFULL),
+                      static_cast<unsigned long long>(r & 0xFFFFFFFFFFULL));
+        return std::string(buf);
+    }();
+    return epoch;
+}
 
 inline std::string trim_ascii_ws(const std::string& s) {
     size_t b = 0;

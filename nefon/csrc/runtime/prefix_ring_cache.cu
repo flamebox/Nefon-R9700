@@ -528,10 +528,73 @@ Hash128 blake3_128_chain(const Hash128& parent, const int64_t* tokens, int count
     return out;
 }
 
-Hash128 PrefixRingCache::chain_hash(const int64_t* tokens, int n_blocks) {
+Hash128 PrefixRingCache::chain_hash(const int64_t* tokens, int n_blocks, const VisualHashCtx* vc) {
+    const VisualHashCtx empty{};
+    const VisualHashCtx& ctx = vc ? *vc : empty;
     Hash128 h{};
     for (int b = 0; b < n_blocks; ++b) {
-        h = blake3_128_chain(h, tokens + static_cast<size_t>(b) * BLOCK_TOKENS, BLOCK_TOKENS);
+        const int off = b * BLOCK_TOKENS;
+        h = blake3_128_chain_v(h, tokens + off, off, BLOCK_TOKENS, ctx);
+    }
+    return h;
+}
+
+Hash128 blake3_128_mix_visual(const Hash128& parent, const Hash128& digest) {
+    uint32_t cv[8];
+    std::memcpy(cv, B3_IV, sizeof(cv));
+    uint32_t blk[16] = {};
+    blk[0] = static_cast<uint32_t>(parent.hi);
+    blk[1] = static_cast<uint32_t>(parent.hi >> 32);
+    blk[2] = static_cast<uint32_t>(parent.lo);
+    blk[3] = static_cast<uint32_t>(parent.lo >> 32);
+    blk[4] = 0x9E3779B9u; // domain tag: visual marker mix (distinct from the chain header)
+    blk[5] = static_cast<uint32_t>(digest.hi);
+    blk[6] = static_cast<uint32_t>(digest.hi >> 32);
+    blk[7] = static_cast<uint32_t>(digest.lo);
+    blk[8] = static_cast<uint32_t>(digest.lo >> 32);
+    b3_compress(cv, blk, 0, 64, 1u | 2u | 8u); // CHUNK_START | CHUNK_END | ROOT
+    Hash128 out;
+    out.hi = (static_cast<uint64_t>(cv[1]) << 32) | cv[0];
+    out.lo = (static_cast<uint64_t>(cv[3]) << 32) | cv[2];
+    return out;
+}
+
+Hash128 blake3_128_bytes(const void* data, size_t bytes) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint32_t cv[8];
+    std::memcpy(cv, B3_IV, sizeof(cv));
+    uint32_t blk[16] = {};
+    blk[0] = static_cast<uint32_t>(bytes);
+    blk[1] = static_cast<uint32_t>(bytes >> 32);
+    blk[2] = 0x42595445u; // domain tag "BYTE"
+    b3_compress(cv, blk, 0, 64, 1u); // CHUNK_START
+    uint64_t ctr = 1;
+    size_t off = 0;
+    do {
+        const size_t take = std::min<size_t>(64, bytes - off);
+        std::memset(blk, 0, sizeof(blk));
+        if (take > 0) std::memcpy(blk, p + off, take);
+        const bool last = (off + take >= bytes);
+        const uint32_t flags = last ? (2u | 8u) : 0u; // CHUNK_END | ROOT on last block
+        b3_compress(cv, blk, ctr++, static_cast<uint32_t>(take), flags);
+        off += take;
+    } while (off < bytes);
+    Hash128 out;
+    out.hi = (static_cast<uint64_t>(cv[1]) << 32) | cv[0];
+    out.lo = (static_cast<uint64_t>(cv[3]) << 32) | cv[2];
+    return out;
+}
+
+Hash128 blake3_128_chain_v(const Hash128& parent, const int64_t* tokens, int span_start, int count,
+                           const VisualHashCtx& vc) {
+    Hash128 h = blake3_128_chain(parent, tokens, count);
+    if (!vc.active() || count <= 0) return h;
+    const int span_end = span_start + count;
+    for (int i = 0; i < vc.count; ++i) {
+        const VisualMarker& m = vc.markers[i];
+        if (m.end <= span_start) continue;
+        if (m.start >= span_end) break;
+        h = blake3_128_mix_visual(h, m.digest);
     }
     return h;
 }
@@ -1099,8 +1162,12 @@ int PrefixRingCache::lookup_longest_prefix(
     const int64_t* tokens,
     int total_len,
     Hash128& out_hash,
-    TailMatch* out_tail
+    TailMatch* out_tail,
+    const VisualHashCtx* vc,
+    bool require_exact_state_leaf
 ) const {
+    const VisualHashCtx empty{};
+    const VisualHashCtx& ctx = vc ? *vc : empty;
     if (out_tail) *out_tail = TailMatch{};
     if (!enabled_ || total_len <= BLOCK_TOKENS) return 0;
 
@@ -1118,7 +1185,7 @@ int PrefixRingCache::lookup_longest_prefix(
     kv_boundary_hashes.reserve(static_cast<size_t>(max_prefix / BLOCK_TOKENS));
 
     for (int off = 0; off < max_prefix; off += BLOCK_TOKENS) {
-        h = blake3_128_chain(h, tokens + off, BLOCK_TOKENS);
+        h = blake3_128_chain_v(h, tokens + off, off, BLOCK_TOKENS, ctx);
         const int cur_prefix = off + BLOCK_TOKENS;
 
         bool kv_ok = false;
@@ -1150,6 +1217,10 @@ int PrefixRingCache::lookup_longest_prefix(
         if (!st_ok && spill_.enabled() && spill_.has_state(h)) {
             st_ok = true;
         }
+        if (st_ok && require_exact_state_leaf) {
+            LeafInfo li{};
+            if (leaf_info(h, li) && li.comp_end > li.comp_start) st_ok = false;
+        }
         if (st_ok) {
             best_len = cur_prefix;
             best_hash = h;
@@ -1172,7 +1243,7 @@ int PrefixRingCache::lookup_longest_prefix(
             if (bidx < 0 || bidx >= static_cast<int>(kv_boundary_hashes.size())) continue;
             if (kv_boundary_hashes[static_cast<size_t>(bidx)] != m.base_hash) continue;
             const int tail_n = m.full_len - m.aligned_len;
-            const Hash128 th = blake3_128_chain(m.base_hash, tokens + m.aligned_len, tail_n);
+            const Hash128 th = blake3_128_chain_v(m.base_hash, tokens + m.aligned_len, m.aligned_len, tail_n, ctx);
             if (th != m.tail_hash) continue;
             best_tail_full = m.full_len;
             out_tail->slot = s;
@@ -1841,7 +1912,8 @@ void PrefixRingCache::capture_tail(
     const DualSlotRecurrentState& state,
     const QsaPagedKvCache& kv,
     void* gpu_scratch,
-    cudaStream_t stream_compute
+    cudaStream_t stream_compute,
+    const VisualHashCtx* vc
 ) const {
     if (!enabled_ || num_tail_slots_ <= 0 || kv_mode_ == kvarn::KVarNMode::OFF) return;
     if (kv.kvarn_mode == kvarn::KVarNMode::OFF || kv.kvarn_tile_bytes <= 0) return;
@@ -1861,7 +1933,8 @@ void PrefixRingCache::capture_tail(
     const KVarNTailLayout lay = make_kvarn_tail_layout(kv.kvarn_tile_bytes, n_tiles, n_idx);
     if (tail_packed_off_ + lay.packed_end > tail_slot_bytes_) return;
 
-    const Hash128 tail_hash = blake3_128_chain(base_hash, tail_tokens, tail_n);
+    const VisualHashCtx empty{};
+    const Hash128 tail_hash = blake3_128_chain_v(base_hash, tail_tokens, aligned_len, tail_n, vc ? *vc : empty);
     for (int i = 0; i < num_tail_slots_; ++i) {
         TailSlotMeta& m = tail_slots_[static_cast<size_t>(i)];
         if (m.full_len == full_len && m.aligned_len == aligned_len &&

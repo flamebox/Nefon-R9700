@@ -405,6 +405,17 @@ void HostHugePageDma::clear_visual_embedding_override() {
     visual_override_rows_.clear();
 }
 
+void HostHugePageDma::advance_visual_override_tokens(const int64_t* tokens, int n) {
+    if (visual_override_rows_.empty() || tokens == nullptr || n <= 0) return;
+    size_t pads = 0;
+    for (int i = 0; i < n; ++i) {
+        const int64_t tid = tokens[i];
+        if (tid == visual_override_image_pad_id_ || tid == visual_override_video_pad_id_) ++pads;
+    }
+    const size_t rows = visual_override_rows_.size() / ModelConfig::HIDDEN_SIZE;
+    visual_override_cursor_ = std::min(visual_override_cursor_ + pads, rows);
+}
+
 int HostHugePageDma::prefetch_tokens_async(
     const int64_t* history_ids,
     int ctx_len,

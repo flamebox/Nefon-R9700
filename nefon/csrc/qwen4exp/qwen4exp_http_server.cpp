@@ -1315,7 +1315,8 @@ void Qwen4ExpHttpServer::run() {
 
             std::string clean_content;
             nlohmann::json parsed_calls;
-            parse_tool_calls_if_enabled(content_raw, clean_content, parsed_calls, eff_tools, "call_" + std::to_string(rid) + "_");
+            parse_tool_calls_if_enabled(content_raw, clean_content, parsed_calls, eff_tools,
+                                        "call_" + tool_call_id_epoch() + "_" + std::to_string(rid) + "_");
 
             std::string finish = gres.finish_reason;
             if (parsed_calls.is_array() && !parsed_calls.empty()) finish = "tool_calls";
@@ -1394,7 +1395,7 @@ void Qwen4ExpHttpServer::run() {
                 }
 
                 ThinkSplit ts(params.start_in_think);
-                ToolCallStreamParser tc_parser(eff_tools, "call_" + std::to_string(rid) + "_", tools_enabled, 0);
+                ToolCallStreamParser tc_parser(eff_tools, "call_" + tool_call_id_epoch() + "_" + std::to_string(rid) + "_", tools_enabled, 0);
                 bool any_tool = false;
                 auto emit_content = [&](const std::string& s) {
                     if (!s.empty()) (void)send_chunk(nlohmann::json{{"content", s}}, nullptr);

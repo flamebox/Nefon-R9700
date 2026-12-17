@@ -19,4 +19,24 @@ struct Hash128Hasher {
     }
 };
 
+// One multimodal attachment inside a rendered prompt: the contiguous token range
+// [start, end) that covers its pad tokens (<|image_pad|>/<|video_pad|>) plus a
+// 128-bit digest of the injected ViT embedding rows (and grid layout). Two prompts
+// with identical token IDs but different images must never share prefix KV, so the
+// rolling prefix hash folds in every marker whose span overlaps the hashed token
+// span. Prompts without visual markers hash exactly as before.
+struct VisualMarker {
+    int start = 0; // absolute prompt token index of the first pad of this attachment
+    int end = 0;   // one past the last pad of this attachment
+    Hash128 digest{};
+};
+
+// Sorted, non-overlapping marker list belonging to one prompt. `markers == nullptr`
+// or `count == 0` is the pure-text case (no visual mixing).
+struct VisualHashCtx {
+    const VisualMarker* markers = nullptr;
+    int count = 0;
+    bool active() const noexcept { return markers != nullptr && count > 0; }
+};
+
 } // namespace hf

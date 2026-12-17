@@ -60,13 +60,25 @@ public:
                                        std::vector<float> rows);
     void clear_visual_embedding_override();
 
+    // Content-keyed visual attachment spans for the request (sorted, non-overlapping
+    // [start, end) token ranges with a digest of the injected ViT rows). Folded into
+    // every prefix-ring hash whose token span overlaps a marker, so two prompts with
+    // identical pad tokens but different images can never share cached KV, while the
+    // pure-text prefix before the first image keeps its existing cache keys.
+    void set_visual_markers(std::vector<VisualMarker> markers);
+
     // --- Multimodal: Interleaved-MRoPE positions ---------------------------------
     // `pos3` is [M][3] = (t, h, w) for every token of the prompt about to be
-    // prefilled from slot 0 (a visual request never resumes or reuses a cached
-    // prefix). Tokens generated afterwards continue at slot + (max(pos) + 1 - M),
-    // the same delta the reference processor reports for decoding. Clear with
-    // clear_mrope_positions() once the request is done.
+    // prefilled from slot 0. Tokens generated afterwards continue at
+    // slot + (max(pos) + 1 - M), the same delta the reference processor reports for
+    // decoding. Clear with clear_mrope_positions() once the request is done.
     void set_mrope_positions(const std::vector<int32_t>& pos3);
+    // Drop the per-slot prompt table but keep the decode position delta
+    // (max_pos+1 - prompt_len). Backbone decode queries use slot + delta; with the
+    // table gone, speculative/MTP drafter slots that are out of sync with the
+    // backbone prompt (position-relative KV after a prefix restore) also stay in
+    // bounds and keep relative RoPE differences unchanged.
+    void enter_mrope_decode();
     void clear_mrope_positions();
 
     // Exact forward pass for `tokens` (length M >= 1), updating committed state/KV.
@@ -481,7 +493,7 @@ private:
     uint64_t gdn_ckpt_epoch_ = 0;
     std::vector<half> gdn_ckpt_io_buf_; // reusable 30 MiB staging buffer for L3 disk I/O
     Hash128 active_gdn_ckpt_root_{};
-    static Hash128 compute_gdn_ckpt_root(const int64_t* full_tokens, int n_tokens);
+    Hash128 compute_gdn_ckpt_root(const int64_t* full_tokens, int n_tokens) const;
     GdnCkptBucket* find_gdn_ckpt_bucket(Hash128 root);
     GdnCkptBucket& reset_gdn_ckpt_bucket(Hash128 root);
 
@@ -520,6 +532,7 @@ private:
     // Device table behind the MRoPE override ([mrope_cap_] = 3 * prompt length).
     int32_t* d_mrope_table_ = nullptr;
     size_t mrope_cap_ = 0;
+    int32_t mrope_decode_delta_ = 0;
     std::vector<int64_t> recent_tokens_;
     void append_recent_tokens(const int64_t* toks, int n, bool advance_cursor = true);
 
@@ -533,6 +546,19 @@ private:
     RecurrentCheckpoint ckpt_sys_;            // end of the pinned system/tools prefix
     RecurrentCheckpoint ckpt_last_;           // end of the last prefilled prompt (= start of the assistant turn)
     std::vector<int64_t> session_prompt_;     // prompt whose KV occupies kv_[0, size); empty = nothing reusable
+    // Visual markers belonging to session_prompt_ (empty for pure-text sessions).
+    std::vector<VisualMarker> session_visual_markers_;
+    // Visual markers of the request currently being prefilled / decoded.
+    // active: set by set_visual_markers, drives hashing during prefill.
+    // live: snapshot used by the live boundary cursor (prefill + decode).
+    std::vector<VisualMarker> active_visual_markers_;
+    std::vector<VisualMarker> live_visual_markers_;
+    VisualHashCtx visual_ctx_active_() const { return {active_visual_markers_.data(), static_cast<int>(active_visual_markers_.size())}; }
+    VisualHashCtx visual_ctx_live_() const { return {live_visual_markers_.data(), static_cast<int>(live_visual_markers_.size())}; }
+    VisualHashCtx visual_ctx_session_() const { return {session_visual_markers_.data(), static_cast<int>(session_visual_markers_.size())}; }
+    Hash128 chain_vis(const Hash128& parent, const int64_t* tokens, int span_start, int count) const;
+    // Length of the common visual prefix of two marker lists, clipped at `limit`.
+    static int visual_common_prefix_len(const std::vector<VisualMarker>& a, const std::vector<VisualMarker>& b, int limit);
     void save_checkpoint(RecurrentCheckpoint& c, int len);
     void restore_checkpoint(const RecurrentCheckpoint& c);
     int  resume_session(const int64_t* tokens, int M);
@@ -540,6 +566,7 @@ private:
     struct SessionStash {
         RecurrentCheckpoint sys, last;
         std::vector<int64_t> prompt;
+        std::vector<VisualMarker> visual_markers;
         std::vector<uint8_t> kv; // packed KV chunks [0, kv_chunks * BLOCK_TOKENS)
         int kv_chunks = 0;
         int sess_comp_start = 0;  // the session's LazyPHOTON memory, set aside with it
@@ -559,7 +586,6 @@ private:
     Hash128 live_chain_hash_{};
     int live_chain_base_ = 0;
     bool live_cursor_valid_ = false;
-    bool last_turn_had_visuals_ = false;
     std::vector<int64_t> live_tail_toks_;
     std::vector<PendingBoundary> live_pending_boundaries_;
     void invalidate_live_cursor();

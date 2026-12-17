@@ -18,6 +18,19 @@ namespace hf {
 // Pure C++20 BLAKE3-128 rolling prefix hash over 2,048-token blocks
 Hash128 blake3_128_chain(const Hash128& parent, const int64_t* tokens, int count);
 
+// Same rolling hash, with visual attachment digests folded in for every VisualMarker
+// overlapping the token span [span_start, span_start + count). `tokens` points at
+// prompt token `span_start`. Returns blake3_128_chain() bit-for-bit when `vc` is
+// inactive (text-only prompts keep their existing cache keys).
+Hash128 blake3_128_chain_v(const Hash128& parent, const int64_t* tokens, int span_start, int count,
+                           const VisualHashCtx& vc);
+
+// Domain-separated mix of a visual digest into a chain state.
+Hash128 blake3_128_mix_visual(const Hash128& parent, const Hash128& digest);
+
+// One-shot BLAKE3-128 over arbitrary bytes (used for visual embedding content digests).
+Hash128 blake3_128_bytes(const void* data, size_t bytes);
+
 // 24 GiB 2MB-HugePage Host DRAM Prefix Imprint Ring Cache
 // Stores deduplicated 2,048-token QSA KV chunks (22.5 MiB each) + 61.56 MiB recurrent
 // state imprints (30x GDN FP32 + 30x GDN conv + 1x PLE conv + 10x QSA idx_raw).
@@ -158,10 +171,14 @@ public:
     );
 
     // Hash of the first `n_blocks` 2,048-token blocks of `tokens`: the key of that boundary.
-    static Hash128 chain_hash(const int64_t* tokens, int n_blocks);
+    static Hash128 chain_hash(const int64_t* tokens, int n_blocks, const VisualHashCtx* vc = nullptr);
 
+    // Longest cached boundary for this prompt. `require_exact_state_leaf` refuses state
+    // leaves whose middle is PHOTON-compressed (used by requests that prefill 100% exact).
     int lookup_longest_prefix(const int64_t* tokens, int total_len, Hash128& out_hash,
-                              TailMatch* out_tail = nullptr) const;
+                              TailMatch* out_tail = nullptr,
+                              const VisualHashCtx* vc = nullptr,
+                              bool require_exact_state_leaf = false) const;
 
     // Restore matched prefix (`out_hash`) from Host HugePages (or L3 NVMe spillover) -> GPU VRAM.
     // Returns restored prefix length in tokens (0 if entry was invalidated).
@@ -228,7 +245,8 @@ public:
         const DualSlotRecurrentState& state,
         const QsaPagedKvCache& kv,
         void* gpu_scratch,
-        cudaStream_t stream_compute
+        cudaStream_t stream_compute,
+        const VisualHashCtx* vc = nullptr
     ) const;
     bool restore_tail(
         const TailMatch& match,

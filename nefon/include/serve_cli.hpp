@@ -364,7 +364,7 @@ inline void print_serve_usage() {
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
-                "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
+                "       [--no-vision] [--vision-max-attachments 64] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
                 "       [--vision-video-side 448] [--vision-video-fps 2] [--vision-allow-http] [--vision-allow-local-files]\n\n"
                 "       Images are resized with the checkpoint's smart_resize (sides are multiples of\n"
                 "       32, pixel count within [--vision-min-pixels, --vision-max-pixels]); larger budgets read\n"

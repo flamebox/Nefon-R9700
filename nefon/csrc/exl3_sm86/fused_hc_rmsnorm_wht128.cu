@@ -3,6 +3,8 @@
 #include "arena_allocator.cuh"
 
 #include <cmath>
+#include <cstdio>
+#include <vector>
 #include <stdexcept>
 #include <cstdlib>
 namespace hf {
@@ -1315,6 +1317,116 @@ void gr_up_mma_128cta_fused_kernel(
     }
 }
 
+
+// Prefill fused HyperConnections up-projection + 4-head sigmoid gated mean.
+// Replaces the rocBLAS up GEMM (up_f16 = t_f16 @ up_w^T) plus the separate
+// gr_sigmoid_mean_vec4_f16 pass (which wrote and re-read 16 MiB/M-tile of up_f16)
+// with one WMMA kernel processing 64 tokens per block (4x weight reuse per load).
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+template <int MT = 64>
+__global__ __launch_bounds__(256)
+void gr_up_mma_prefill_fused_kernel(
+    const half* __restrict__ t_f16,      // [M, 256] post-SiLU gate vector
+    const half* __restrict__ up_w,       // [4, 2048, 256]
+    const half* __restrict__ normed_f16, // [M, 4, 2048]
+    half* __restrict__ mixed_f16,        // [M, 2048]
+    int M
+) {
+    static_assert(MT == 64, "MT must be 64");
+    constexpr int D = ModelConfig::HIDDEN_SIZE; // 2048
+    constexpr int R = ModelConfig::HC_RANK;     // 256
+    const int d_base = blockIdx.x * 16;
+    const int m_base = blockIdx.y * MT;
+    if (m_base >= M) return;
+    const int m_cnt = min(MT, M - m_base);
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int h      = warp >> 1;
+    const int kh     = warp & 1;
+    const int l16    = lane & 15;
+    const int hi     = lane >> 4;
+    const int k_base = kh * 128;
+
+    __shared__ float s_g[4][2][MT][16];
+
+    {
+        const half* w_ptr = up_w + (static_cast<size_t>(h) * D + d_base + l16) * R;
+        wmma_fv8_t wacc[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) wacc[c] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+        const bool vc0 = (0 * 16 + l16) < m_cnt;
+        const bool vc1 = (1 * 16 + l16) < m_cnt;
+        const bool vc2 = (2 * 16 + l16) < m_cnt;
+        const bool vc3 = (3 * 16 + l16) < m_cnt;
+        const half* t0 = vc0 ? (t_f16 + static_cast<size_t>(m_base + 0 * 16 + l16) * R) : t_f16;
+        const half* t1 = vc1 ? (t_f16 + static_cast<size_t>(m_base + 1 * 16 + l16) * R) : t_f16;
+        const half* t2 = vc2 ? (t_f16 + static_cast<size_t>(m_base + 2 * 16 + l16) * R) : t_f16;
+        const half* t3 = vc3 ? (t_f16 + static_cast<size_t>(m_base + 3 * 16 + l16) * R) : t_f16;
+        const wmma_hv_t zero_hv = {};
+        #pragma unroll
+        for (int k = 0; k < 128; k += 16) {
+            const wmma_hv_t a_hv = ld_wmma_hv(w_ptr + k_base + k, hi);
+            const wmma_hv_t b0 = vc0 ? ld_wmma_hv(t0 + k_base + k, hi) : zero_hv;
+            const wmma_hv_t b1 = vc1 ? ld_wmma_hv(t1 + k_base + k, hi) : zero_hv;
+            const wmma_hv_t b2 = vc2 ? ld_wmma_hv(t2 + k_base + k, hi) : zero_hv;
+            const wmma_hv_t b3 = vc3 ? ld_wmma_hv(t3 + k_base + k, hi) : zero_hv;
+            wacc[0] = wmma_f16_f32_16x16x16(a_hv, b0, wacc[0]);
+            wacc[1] = wmma_f16_f32_16x16x16(a_hv, b1, wacc[1]);
+            wacc[2] = wmma_f16_f32_16x16x16(a_hv, b2, wacc[2]);
+            wacc[3] = wmma_f16_f32_16x16x16(a_hv, b3, wacc[3]);
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d_loc = wmma_acc_row(j, hi);
+            if (vc0) s_g[h][kh][0 * 16 + l16][d_loc] = wacc[0][j];
+            if (vc1) s_g[h][kh][1 * 16 + l16][d_loc] = wacc[1][j];
+            if (vc2) s_g[h][kh][2 * 16 + l16][d_loc] = wacc[2][j];
+            if (vc3) s_g[h][kh][3 * 16 + l16][d_loc] = wacc[3][j];
+        }
+    }
+    __syncthreads();
+
+    const int total_vec = m_cnt * 4; // 4 consecutive hidden channels per thread
+    for (int idx = tid; idx < total_vec; idx += 256) {
+        const int m   = idx >> 2;
+        const int dl4 = (idx & 3) << 2;
+        const int dc  = d_base + dl4;
+        const int mg  = m_base + m;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        #pragma unroll
+        for (int hh = 0; hh < 4; ++hh) {
+            const float g0 = __half2float(__float2half(s_g[hh][0][m][dl4 + 0] + s_g[hh][1][m][dl4 + 0]));
+            const float g1 = __half2float(__float2half(s_g[hh][0][m][dl4 + 1] + s_g[hh][1][m][dl4 + 1]));
+            const float g2 = __half2float(__float2half(s_g[hh][0][m][dl4 + 2] + s_g[hh][1][m][dl4 + 2]));
+            const float g3 = __half2float(__float2half(s_g[hh][0][m][dl4 + 3] + s_g[hh][1][m][dl4 + 3]));
+            const uint2 nv = __ldg(reinterpret_cast<const uint2*>(
+                normed_f16 + (static_cast<size_t>(mg) * 4 + hh) * D + dc));
+            const half2 nh0 = *reinterpret_cast<const half2*>(&nv.x);
+            const half2 nh1 = *reinterpret_cast<const half2*>(&nv.y);
+            const float2 n0 = __half22float2(nh0);
+            const float2 n1 = __half22float2(nh1);
+            a0 = fmaf(1.0f / (1.0f + __expf(-g0)), n0.x, a0);
+            a1 = fmaf(1.0f / (1.0f + __expf(-g1)), n0.y, a1);
+            a2 = fmaf(1.0f / (1.0f + __expf(-g2)), n1.x, a2);
+            a3 = fmaf(1.0f / (1.0f + __expf(-g3)), n1.y, a3);
+        }
+        uint2 ov;
+        half2 o0 = __floats2half2_rn(a0 * 0.25f, a1 * 0.25f);
+        half2 o1 = __floats2half2_rn(a2 * 0.25f, a3 * 0.25f);
+        ov.x = *reinterpret_cast<const uint32_t*>(&o0);
+        ov.y = *reinterpret_cast<const uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(mixed_f16 + static_cast<size_t>(mg) * D + dc) = ov;
+    }
+}
+#else
+template <int MT = 64>
+__global__ __launch_bounds__(256)
+void gr_up_mma_prefill_fused_kernel(
+    const half*, const half*, const half*, half*, int
+) {}
+#endif
+
 // Prefill helpers (M > 8): cuBLAS GEMMs + vectorized elementwise activations
 __global__ __launch_bounds__(256)
 void gr_silu_div4_kernel(const float* __restrict__ in, half* __restrict__ out, int total) {
@@ -1557,7 +1669,8 @@ void gr_apply_rmsnorm_inject_4h_mt_kernel(
             if (tid < 4) {
                 float tot = s_red[tid][0] + s_red[tid][1] + s_red[tid][2] + s_red[tid][3]
                           + s_red[tid][4] + s_red[tid][5] + s_red[tid][6] + s_red[tid][7];
-                out_post_f32[m * 4 + tid] = tot;
+                const float x = tot * 0.25f;
+                out_post_f32[m * 4 + tid] = 2.0f / (1.0f + __expf(-x));
             }
             __syncthreads();
         }
@@ -1598,7 +1711,21 @@ void launch_gated_residual_mix(
 
     // Step 1: optional fused residual apply_ + per-stream FP32 RMSNorm (1 + w)
     if (M > max_mma_m) {
-        if (gr_hc_rms4_singlepass_enabled()) {
+        static const int hc_norm_tpb = []() {
+            const char* s = std::getenv("NEFON_HIP_HC_NORM_TPB");
+            return s ? std::atoi(s) : 0;
+        }();
+        if (hc_norm_tpb == 4) {
+            gr_apply_rmsnorm_inject_4h_mt_kernel<4><<<(M + 3) / 4, 256, 0, stream>>>(
+                streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1,
+                gr.has_inject ? gr.inject : nullptr, normed_f16,
+                gr.has_inject ? out_post_f32 : nullptr, M);
+        } else if (hc_norm_tpb == 8) {
+            gr_apply_rmsnorm_inject_4h_mt_kernel<8><<<(M + 7) / 8, 256, 0, stream>>>(
+                streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1,
+                gr.has_inject ? gr.inject : nullptr, normed_f16,
+                gr.has_inject ? out_post_f32 : nullptr, M);
+        } else if (gr_hc_rms4_singlepass_enabled()) {
             gr_apply_rmsnorm_inject_4h_singlepass_kernel<<<M, 256, 0, stream>>>(
                 streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1,
                 gr.has_inject ? gr.inject : nullptr, normed_f16,
@@ -1725,20 +1852,28 @@ void launch_gated_residual_mix(
                 gr.up_i8, gr.up_scale, tmp_w_f16, VEC8, ModelConfig::HC_RANK / 8);
             up_ptr = tmp_w_f16;
         }
-
-        // FP32-accum -> FP16 output (exact precision + 2x smaller up_f16 DRAM traffic: 16 MiB vs 32 MiB!)
-        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                     ModelConfig::HC_FLAT_DIM, M, ModelConfig::HC_RANK,
-                     &alpha,
-                     up_ptr, CUDA_R_16F, ModelConfig::HC_RANK,
-                     t_f16, CUDA_R_16F, ModelConfig::HC_RANK,
-                     &beta,
-                     up_f16, CUDA_R_16F, ModelConfig::HC_FLAT_DIM,
-                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-
-        int n_vec8 = M * (ModelConfig::HIDDEN_SIZE / 8);
+        static const bool hc_fused_up = []() {
+            const char* s = std::getenv("NEFON_HIP_HC_FUSED_UP");
+            return s == nullptr || std::atoi(s) != 0;
+        }();
         if (do_prof_hc) cudaEventRecord(he4, stream);
-        gr_sigmoid_mean_vec4_f16_kernel<<<(n_vec8 + 255) / 256, 256, 0, stream>>>(up_f16, normed_f16, out_mixed_f16, M);
+        if (hc_fused_up) {
+            const int n_mtiles = (M + 63) / 64;
+            gr_up_mma_prefill_fused_kernel<64><<<dim3(ModelConfig::HIDDEN_SIZE / 16, n_mtiles), 256, 0, stream>>>(
+                t_f16, up_ptr, normed_f16, out_mixed_f16, M);
+        } else {
+            // FP32-accum -> FP16 output (exact precision + 2x smaller up_f16 DRAM traffic: 16 MiB vs 32 MiB!)
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         ModelConfig::HC_FLAT_DIM, M, ModelConfig::HC_RANK,
+                         &alpha,
+                         up_ptr, CUDA_R_16F, ModelConfig::HC_RANK,
+                         t_f16, CUDA_R_16F, ModelConfig::HC_RANK,
+                         &beta,
+                         up_f16, CUDA_R_16F, ModelConfig::HC_FLAT_DIM,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            int n_vec8 = M * (ModelConfig::HIDDEN_SIZE / 8);
+            gr_sigmoid_mean_vec4_f16_kernel<<<(n_vec8 + 255) / 256, 256, 0, stream>>>(up_f16, normed_f16, out_mixed_f16, M);
+        }
         if (do_prof_hc) {
             cudaEvent_t he5 = nullptr;
             cudaEventCreate(&he5);
@@ -1781,6 +1916,69 @@ void test_launch_gr_apply_rmsnorm_inject_4h(
             streams, y_prev, post_prev, norm_w_p1, inject_w, normed_f16, out_post_f32, M);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+int run_hc_up_fused_parity_test(cudaStream_t stream) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
+    constexpr int M = 70; // two 64-row tiles with a partial tail tile
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    constexpr int R = ModelConfig::HC_RANK;
+    const size_t n_t = static_cast<size_t>(M) * R;
+    const size_t n_w = 4ULL * D * R;
+    const size_t n_n = static_cast<size_t>(M) * 4 * D;
+    const size_t n_m = static_cast<size_t>(M) * D;
+    std::vector<half> h_t(n_t), h_w(n_w), h_n(n_n);
+    for (size_t i = 0; i < n_t; ++i) h_t[i] = __float2half(float((int(i * 13 + 5) % 31) - 15) * 0.02f);
+    for (size_t i = 0; i < n_w; ++i) h_w[i] = __float2half(float((int(i * 7 + 9) % 23) - 11) * 0.01f);
+    for (size_t i = 0; i < n_n; ++i) h_n[i] = __float2half(float((int(i * 11 + 1) % 29) - 14) * 0.03f);
+    half *d_t=nullptr, *d_w=nullptr, *d_n=nullptr, *d_o=nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&d_t, n_t * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_w, n_w * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_n, n_n * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_o, n_m * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemcpy(d_t, h_t.data(), n_t*sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), n_w*sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_n, h_n.data(), n_n*sizeof(half), cudaMemcpyHostToDevice));
+    gr_up_mma_prefill_fused_kernel<64><<<dim3(D / 16, (M + 63) / 64), 256, 0, stream>>>(
+        d_t, d_w, d_n, d_o, M);
+    HF_CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<half> h_o(n_m);
+    HF_CUDA_CHECK(cudaMemcpy(h_o.data(), d_o, n_m*sizeof(half), cudaMemcpyDeviceToHost));
+
+    // CPU reference: fp32 accumulation, same sigmoid-gated 4-head mean.
+    std::vector<float> h_tf(n_t), h_wf(n_w), h_nf(n_n);
+    for (size_t i = 0; i < n_t; ++i) h_tf[i] = __half2float(h_t[i]);
+    for (size_t i = 0; i < n_w; ++i) h_wf[i] = __half2float(h_w[i]);
+    for (size_t i = 0; i < n_n; ++i) h_nf[i] = __half2float(h_n[i]);
+    float max_abs = 0.0f; float max_rel = 0.0f; int bad = 0;
+    for (int m = 0; m < M; ++m) {
+        for (int d = 0; d < D; ++d) {
+            float sum = 0.0f;
+            for (int hh = 0; hh < 4; ++hh) {
+                const float* wrow = &h_wf[(static_cast<size_t>(hh) * D + d) * R];
+                const float* trow = &h_tf[static_cast<size_t>(m) * R];
+                float up = 0.0f;
+                for (int r = 0; r < R; ++r) up = fmaf(trow[r], wrow[r], up);
+                const float g = 1.0f / (1.0f + expf(-up));
+                sum = fmaf(g, h_nf[(static_cast<size_t>(m) * 4 + hh) * D + d], sum);
+            }
+            const float ref = sum * 0.25f;
+            const float got = __half2float(h_o[static_cast<size_t>(m) * D + d]);
+            if (!std::isfinite(got)) { ++bad; continue; }
+            const float diff = std::fabs(got - ref);
+            max_abs = std::max(max_abs, diff);
+            if (std::fabs(ref) > 0.05f) max_rel = std::max(max_rel, diff / std::fabs(ref));
+        }
+    }
+    const bool ok = bad == 0 && max_abs <= 1e-2f && max_rel <= 2e-2f;
+    std::printf("[%s] HC-UP-FUSED parity max_abs=%.6g max_rel=%.6g bad=%d\n",
+                ok ? "PASS" : "FAIL", max_abs, max_rel, bad);
+    cudaFree(d_t); cudaFree(d_w); cudaFree(d_n); cudaFree(d_o);
+    return ok ? 0 : 1;
+#else
+    (void)stream;
+    return 0;
+#endif
 }
 
 } // namespace hf

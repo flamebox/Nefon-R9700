@@ -499,6 +499,138 @@ int run_prefill_kvarn_wmma_case(const char* label, int M, int past_len, bool spa
     return ok ? 0 : 1;
 }
 
+template <int V_BITS, int QG = 8>
+int run_prefill_kvarn_wmma_pair_case(const char* label, int M, int past_len, bool sparse,
+                                     int seed, float atol, float rtol) {
+    constexpr int D = 256;
+    constexpr int G = kvarn::KVARN_GROUP;
+    constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(D, 4, V_BITS);
+    constexpr int STRIDE = QG * 512 + 8;
+    const int query_stride = 1;
+    const int num_tiles = std::max(2, ((past_len + M * query_stride) >> 7) + 1);
+    const size_t n_heads = static_cast<size_t>(M) * 16;
+
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> sym(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> ksc_dist(0.04f, 0.12f);
+    std::uniform_real_distribution<float> kzp_dist(-0.4f, 0.4f);
+    std::uniform_real_distribution<float> ksr_dist(0.05f, 0.20f);
+    std::uniform_real_distribution<float> vsc_dist(0.04f, 0.12f);
+    std::uniform_real_distribution<float> vsr_dist(0.05f, 0.20f);
+    std::uniform_real_distribution<float> vzp_dist(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+
+    std::vector<float> h_q(n_heads * D);
+    for (float& v : h_q) v = sym(rng);
+    std::vector<half> h_gate(n_heads * D);
+    for (half& v : h_gate) v = __float2half(sym(rng));
+    std::vector<half> h_k_sink(128ULL * 2 * D), h_v_sink(128ULL * 2 * D);
+    std::vector<half> h_k_tail(256ULL * 2 * D), h_v_tail(256ULL * 2 * D);
+    for (half& v : h_k_sink) v = __float2half(sym(rng) * 0.5f);
+    for (half& v : h_v_sink) v = __float2half(sym(rng) * 0.5f);
+    for (half& v : h_k_tail) v = __float2half(sym(rng) * 0.5f);
+    for (half& v : h_v_tail) v = __float2half(sym(rng) * 0.5f);
+
+    std::vector<uint8_t> h_tiles(static_cast<size_t>(num_tiles) * 2 * L.tile_bytes);
+    for (uint8_t& v : h_tiles) v = static_cast<uint8_t>(byte_dist(rng));
+    for (int t = 0; t < num_tiles; ++t) {
+        for (int kvh = 0; kvh < 2; ++kvh) {
+            const size_t base = (static_cast<size_t>(t) * 2 + kvh) * L.tile_bytes;
+            for (int d = 0; d < D; ++d) {
+                store_half_bytes(h_tiles.data(), base + static_cast<size_t>(L.k_s_col_off) + d * 2, __float2half(ksc_dist(rng)));
+                store_half_bytes(h_tiles.data(), base + static_cast<size_t>(L.k_zp_off) + d * 2, __float2half(kzp_dist(rng)));
+                store_half_bytes(h_tiles.data(), base + static_cast<size_t>(L.v_s_col_off) + d * 2, __float2half(vsc_dist(rng)));
+            }
+            for (int g = 0; g < G; ++g) {
+                store_half_bytes(h_tiles.data(), base + static_cast<size_t>(L.k_s_row_off) + g * 2, __float2half(ksr_dist(rng)));
+                store_half_bytes(h_tiles.data(), base + static_cast<size_t>(L.v_s_row_off) + g * 2, __float2half(vsr_dist(rng)));
+                store_half_bytes(h_tiles.data(), base + static_cast<size_t>(L.v_zp_off) + g * 2, __float2half(vzp_dist(rng)));
+            }
+        }
+    }
+
+    std::vector<int32_t> h_sel_blks(static_cast<size_t>(M) * 512, 0);
+    std::vector<int32_t> h_sel_cnts(M, 0);
+    if (sparse) {
+        const int max_blk = std::max(1, ((past_len + M * query_stride) >> 2) - 1);
+        for (int m = 0; m < M; ++m) {
+            const int n = 24 + (m % 7) * 5; // varied per-query selection sizes
+            h_sel_cnts[m] = n;
+            for (int i = 0; i < n; ++i) {
+                h_sel_blks[static_cast<size_t>(m) * 512 + i] = (i * 3 + m * 5) % max_blk;
+            }
+        }
+    }
+
+    float* d_q = alloc_device<float>(h_q.size());
+    half* d_gate = alloc_device<half>(h_gate.size());
+    half* d_k_sink = alloc_device<half>(h_k_sink.size());
+    half* d_v_sink = alloc_device<half>(h_v_sink.size());
+    half* d_k_tail = alloc_device<half>(h_k_tail.size());
+    half* d_v_tail = alloc_device<half>(h_v_tail.size());
+    uint8_t* d_tiles = alloc_device<uint8_t>(h_tiles.size());
+    int32_t* d_sel_blks = alloc_device<int32_t>(h_sel_blks.size());
+    int32_t* d_sel_cnts = alloc_device<int32_t>(h_sel_cnts.size());
+    const int n_groups = (M + QG - 1) / QG;
+    int32_t* d_u_blks = alloc_device<int32_t>(static_cast<size_t>(n_groups) * STRIDE, true);
+    uint8_t* d_u_msks = alloc_device<uint8_t>(static_cast<size_t>(n_groups) * STRIDE, true);
+    int32_t* d_u_cnts = alloc_device<int32_t>(n_groups, true);
+    half* d_out_ref_q = alloc_device<half>(n_heads * D, true);
+    half* d_out_pair = alloc_device<half>(n_heads * D, true);
+
+    HF_CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_k_sink, h_k_sink.data(), h_k_sink.size() * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_v_sink, h_v_sink.data(), h_v_sink.size() * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_k_tail, h_k_tail.data(), h_k_tail.size() * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_v_tail, h_v_tail.data(), h_v_tail.size() * sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_tiles, h_tiles.data(), h_tiles.size(), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_sel_blks, h_sel_blks.data(), h_sel_blks.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_sel_cnts, h_sel_cnts.data(), h_sel_cnts.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    if (sparse) {
+        qsa_build_union_qg_kernel<QG><<<n_groups, 256>>>(
+            d_sel_blks, d_sel_cnts, d_u_blks, d_u_msks, d_u_cnts, past_len, M, query_stride);
+    }
+
+    const int n_heads_i = static_cast<int>(n_heads);
+    const int rot_ctas = (n_heads_i + 7) / 8;
+    // Reference: baseline single-query Q_F16_DIRECT=true kernel.
+    qsa_kvarn_wmma_rotate_vec_kernel<<<rot_ctas, 256>>>(d_q, d_out_ref_q, n_heads_i);
+    qsa_gqa8_prefill_kvarn_wmma_kernel<V_BITS, true><<<dim3(M, 2), 256>>>(
+        d_q, d_gate, d_k_sink, d_v_sink, d_k_tail, d_v_tail, d_tiles,
+        d_sel_blks, d_sel_cnts, d_out_ref_q, past_len, M, sparse, query_stride);
+    // New: pair-packed QG=8 kernel.
+    qsa_kvarn_wmma_rotate_vec_kernel<<<rot_ctas, 256>>>(d_q, d_out_pair, n_heads_i);
+    qsa_gqa8_prefill_kvarn_wmma_mq2_kernel<V_BITS, QG><<<dim3(n_groups, 2), 256 * (QG / 2)>>>(
+        d_q, d_gate, d_k_sink, d_v_sink, d_k_tail, d_v_tail, d_tiles,
+        sparse ? d_u_blks : nullptr, sparse ? d_u_msks : nullptr, sparse ? d_u_cnts : nullptr,
+        d_out_pair, past_len, M, sparse, query_stride);
+    HF_CUDA_CHECK(cudaGetLastError());
+    HF_CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<half> h_ref(n_heads * D), h_pair(n_heads * D);
+    HF_CUDA_CHECK(cudaMemcpy(h_ref.data(), d_out_ref_q, h_ref.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    HF_CUDA_CHECK(cudaMemcpy(h_pair.data(), d_out_pair, h_pair.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    std::vector<float> f_ref(h_ref.size()), f_pair(h_pair.size());
+    for (size_t i = 0; i < h_ref.size(); ++i) {
+        f_ref[i] = __half2float(h_ref[i]);
+        f_pair[i] = __half2float(h_pair[i]);
+    }
+    const ErrorStats stats = compare_f32(f_pair, f_ref, 0.1f);
+    const bool ok = stats_pass(stats, atol, rtol);
+    std::printf("[%s] %s prefill_kvarn_wmma_pair V_BITS=%d M=%d past_len=%d sparse=%d max_abs=%.6g max_rel=%.6g nonfinite=%d\n",
+                ok ? "PASS" : "FAIL", label, V_BITS, M, past_len, sparse ? 1 : 0,
+                stats.max_abs, stats.max_rel, stats.nonfinite);
+
+    free_device(d_q); free_device(d_gate);
+    free_device(d_k_sink); free_device(d_v_sink); free_device(d_k_tail); free_device(d_v_tail);
+    free_device(d_tiles); free_device(d_sel_blks); free_device(d_sel_cnts);
+    free_device(d_u_blks); free_device(d_u_msks); free_device(d_u_cnts);
+    free_device(d_out_ref_q); free_device(d_out_pair);
+    return ok ? 0 : 1;
+}
+
 #endif // defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
 
 int run_all_checks() {
@@ -520,6 +652,13 @@ int run_all_checks() {
     // is divisible by 4, and sel_cnts[0] = 0 -> no process_tile calls.
     failures += run_prefill_kvarn_wmma_case<2>("zero_tile_k4v2", 1, 2055, true, true, 403, 1e-4f, 1e-4f);
     failures += run_prefill_kvarn_wmma_case<4>("zero_tile_k4v4", 1, 2055, true, true, 404, 1e-4f, 1e-4f);
+    failures += run_prefill_kvarn_wmma_pair_case<4>("pair_dense_k4v4", 9, 300, false, 501, 2e-3f, 2e-3f);
+    failures += run_prefill_kvarn_wmma_pair_case<2>("pair_sparse_k4v2", 13, 2110, true, 502, 2e-3f, 2e-3f);
+    failures += run_prefill_kvarn_wmma_pair_case<4>("pair_sparse_k4v4", 13, 2110, true, 503, 2e-3f, 2e-3f);
+    failures += run_prefill_kvarn_wmma_pair_case<4, 4>("pair_qg4_dense_k4v4", 9, 300, false, 504, 2e-3f, 2e-3f);
+    failures += run_prefill_kvarn_wmma_pair_case<4, 4>("pair_qg4_sparse_k4v4", 13, 2110, true, 505, 2e-3f, 2e-3f);
+    failures += run_prefill_kvarn_wmma_pair_case<4, 2>("pair_qg2_dense_k4v4", 9, 300, false, 506, 2e-3f, 2e-3f);
+    failures += run_prefill_kvarn_wmma_pair_case<4, 2>("pair_qg2_sparse_k4v4", 13, 2110, true, 507, 2e-3f, 2e-3f);
 #else
     std::printf("[SKIP] HIP-WMMA-only QSA fused indexer / prefill parity subtests (CUDA or no WMMA)\n");
 #endif

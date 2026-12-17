@@ -3,14 +3,20 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN="$ROOT/nefon/build-hip-r9700/nefon-serve"
+BIN=""
+for _d in build-r9700 build-hip-r9700; do
+  if [[ -x "$ROOT/nefon/$_d/nefon-serve" ]]; then
+    BIN="$ROOT/nefon/$_d/nefon-serve"
+    break
+  fi
+done
 MODEL="$ROOT/model"
 
 # ffmpeg/ffprobe for image/video inference are installed under ~/.local/bin
 export PATH="/home/flamebox/.local/bin:$PATH"
 
-if [[ ! -x "$BIN" ]]; then
-  echo "Error: nefon-serve binary not found: $BIN" >&2
+if [[ -z "$BIN" || ! -x "$BIN" ]]; then
+  echo "Error: nefon-serve binary not found under nefon/build-r9700 or nefon/build-hip-r9700" >&2
   exit 1
 fi
 if [[ ! -f "$MODEL/config.json" ]]; then

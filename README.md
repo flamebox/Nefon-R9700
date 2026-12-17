@@ -1,205 +1,158 @@
-# Nefon
+# Nefon R9700
 
-**Standalone C++20 inference engine (`nefon-serve`) for NVIDIA CUDA and AMD ROCm/HIP — serving 35B to 176B MoE models on a single 24 GB GPU with zero Python at runtime.**
+这是一个基于 [catonooka/nefon](https://github.com/catonooka/nefon) 的改进分支，目标很直接：把 **AMD Radeon AI PRO R9700 (gfx1201 / RDNA4, 32 GB)** 上的 prefill 速度做上去。
 
-By **catonooka**: [X / Twitter](https://x.com/catonooka) · [GitHub](https://github.com/catonooka) · [Hugging Face](https://huggingface.co/catonooka) · [Latest Release](https://github.com/catonooka/nefon/releases) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
+上游项目 Nefon 是一个纯 C++20 的单文件推理引擎 `nefon-serve`，支持 NVIDIA CUDA 和 AMD ROCm/HIP，能跑 Qwen4-35B-A3B EXL3、Qwen3.8-Flash-Next 176B GGUF、Inkling-2-Mini 等模型，并提供 OpenAI / Anthropic 兼容 HTTP 接口。
 
----
+本仓库不是官方上游，而是专门面向 R9700 的 prefill 优化分支。模型格式、服务接口、decode 路径保持上游原样，主要改动都集中在 prefill 相关 kernel、PrefixRing 快照和 GDN / QSA / MoE / HyperConnections 上。
 
-## Headline Numbers (Single 24 GB GPU)
+- 中文文档：当前文件
+- English README: [README.en.md](README.en.md)
+- 上游项目：<https://github.com/catonooka/nefon>
+- 上游完整 CLI / 模型说明：[nefon/README.md](nefon/README.md)
 
-| Capability | Measured Result | Hardware / Engine Path |
-| :--- | :--- | :--- |
-| **Long-Context Prefill (PHOTON)** | **19,845 tok/s** (142.6K, 6/6 Needle) · **14,419 tok/s** (174K) | RX 7900 XTX (HIP) · RTX 3090 Ti (CUDA) |
-| **Lossless Cold Prefill** | **6,895.5 tok/s** at 255K (`36.4 s`, 100% Needle) | RX 7900 XTX (`kvarn-k4v2`, `v0.4.13`) |
-| **Single-Stream Speculative Decode** | **291.1 tok/s** (CUDA) · **265.8 tok/s** (HIP, incl. LoRA) | RTX 3090 Ti (DFly2) · RX 7900 XTX (MTP `k=3`) |
-| **Continuous Batching (`--max-batch 8`)** | **555.2 tok/s** GPU (**403.9 tok/s** SSE) | RX 7900 XTX (`Qwen4-35B-A3B`) |
-| **Multi-Agent Warm Context Switch** | **0.31 ms** 250K restore (`122/122` VRAM skip) · **146.6 tok/s** across 4×35K agents | `PrefixRingCache` + KVarN + tail snapshots |
-| **176B MoE on One 24 GB GPU** | **10,300 tok/s** prefill (245K) · **75–123 tok/s** decode | `qwen4exp` GGUF 3-tier VRAM/RAM/NVMe offload |
-| **Native PEFT LoRA (`--lora`)** | **15.62 MiB VRAM** (rank-32) · **265.8 tok/s** · **0 overhead** when off | Graph-safe batched `uint4` + pre-rotated `o_proj` |
-| **Agent & Tool-Calling APIs** | Native OpenAI `/v1/chat/completions` + Anthropic `/v1/messages` + Web UI | Drop-in for Claude Code, Hermes, Cursor, Cline |
+## 这台机器上的实测环境
 
----
-
-## Supported Model Families (Single Binary)
-
-`nefon-serve` auto-detects the model family from the checkpoint directory:
-
-| Model Family | Format | Key Features | Weights on Hugging Face |
-| :--- | :---: | :--- | :--- |
-| **Qwen4-35B-A3B** *(primary)* | EXL3 4.0bpw (`~30 GB`) | Hybrid GDN + QSA + 256-expert MoE + PLE, PHOTON-DSA v2, KVarN KV (`k4v2`/`k4v4`), DFly2 / DFlash-2 / Native MTP, PEFT LoRA, Vision/Video, `--max-batch 1..8` | [Base EXL3 4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw) · [PHOTON + DFly2 Adapters (~230 MiB)](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4bpw-HyperFold) |
-| **Qwen3.8-Flash-Next 176B** | GGUF (`IQ3_XXS`–`Q8_0`) | 19 native GGML quant kernels, 3-tier VRAM/RAM/NVMe MoE offload (`--moe-ram-gib`), KVarN KV, PHOTON, Vision `--mmproj`, hybrid GGUF drafters (`--draft-model`), batching | Any standard Qwen3.8-Flash-Next 176B GGUF + `mmproj` |
-| **Inkling-2-Mini** | EXL3 4.0bpw / GGUF | 48-pass Looped MoE, Quest / KVarN KV, PHOTON `C=4`, D-Spark / DFlash-2 tree verify, continuous batching | [Inkling-2-Mini EXL3 4.0bpw](https://huggingface.co/catonooka/Inkling-2-Mini-Unbound-EXL3-4.0bpw-h8-Fuego-Logits) |
-
----
-
-## 60-Second Quick Start
-
-### 1. Download Weights (Qwen4-35B-A3B)
+- 显卡：AMD Radeon AI PRO R9700，32 GB 显存，gfx1201，64 CU
+- 系统：Linux 6.14
+- 软件：ROCm 10.1（`/opt/rocm` 指向 `core-10.1`），HIP 7.16.26385，AMD clang 24.0.0git
+- CPU / 内存：AMD Ryzen 7 5700X，62 GB 内存
+- 模型：Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw（约 30 GB）
+- 启动参数：
 
 ```bash
-hf download catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw \
-  --local-dir ./models/qwen4-35b-a3b-exl3
-
-# Optional (~230 MiB): PHOTON v3 (8x prefill) + DFly2 (speculative decode)
-hf download catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4bpw-HyperFold \
-  --local-dir ./models/nefon-adapters
-```
-
-### 2. Build (`nefon-serve`)
-
-Requires CMake `>= 3.24`, C++20 (`g++`/`clang++`), `libpcre2-dev`, `pkg-config`, and CUDA `>= 12.4` or ROCm/HIP.
-
-```bash
-cd nefon
-
-# NVIDIA CUDA (sm_86 = RTX 3090/3090 Ti, sm_89 = RTX 4090, sm_120 = RTX 5090)
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
-cmake --build build -j$(nproc)
-
-# AMD ROCm / HIP (gfx1100 = RX 7900 XTX, gfx1150 = Radeon 890M APU, gfx1200 = RDNA4)
-cmake -B build-hip -DCMAKE_BUILD_TYPE=Release -DNEFON_USE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1100
-cmake --build build-hip -j$(nproc)
-```
-
-### 3. Launch Server
-
-```bash
-# Recommended coding-agent launch (24 GB NVIDIA GPU, PHOTON-DSA v2 + DFly2 + PrefixRing)
-CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
-  --model ./models/qwen4-35b-a3b-exl3 \
-  --vram-arena-mib 23200 \
-  --kv-cache kvarn-k4v2 \
-  --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
-  --prefill-profile photon-dsa \
-  --dfly2 ./models/nefon-adapters/dfly2_qwen4_130m.hfd --draft-k 5 \
+./nefon/build-r9700/nefon-serve \
+  --model ./model \
+  --vram-arena-mib 30720 \
+  --kv-cache kvarn-k4v4 \
+  --max-context 1048576 \
   --prefix-ring-gib 16 \
-  --host 0.0.0.0 --port 8902
+  --prefill-chunk 4096 \
+  --default-max-tokens 65536 \
+  --cap-max-tokens 131072 \
+  --mtp --draft-k 3 \
+  --host 0.0.0.0 --port 1234
 ```
 
-Open `http://127.0.0.1:8902/` for the built-in **Web UI**, or point **Claude Code** directly at `nefon-serve` (no proxy needed):
+## 跑分结果
 
-```json
-{
-  "env": {
-    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8902",
-    "ANTHROPIC_AUTH_TOKEN": "local-nefon",
-    "ANTHROPIC_MODEL": "qwen4-35b-a3b-heretic-exl3-4bpw"
-  }
-}
-```
+测试输入是 7702 个 token 的随机长 prompt，`max_tokens=2`，看服务端日志里的 prefill 时间。优化前 = 把本轮新增的 QSA / MoE / GDN norm / HC up 开关关掉，其他 bit-exact 修复保留；两边用同一个 prompt、同一台机器、同一条命令。连续跑时数字会有 1-2% 波动。
 
-See [nefon/README.md](nefon/README.md) for the full CLI flag reference, prefill profiles (Levels 1–4), `--lora`, `--max-batch`, `--mmap-ngram`, and Prometheus `/metrics`.
+| 项目 | 优化前 | 优化后 | 说明 |
+| :--- | ---: | ---: | :--- |
+| 7702 token 冷 prefill 整请求 | ~1443 ms | ~1345 ms | 约快 7%，约 5.7k tok/s（含快照、MTP prefill、lm_head 等开销） |
+| 4096 token 单个 forward chunk | ~659 ms | ~595-600 ms | 约 6.8-6.9k tok/s（稳态） |
+| 4096 token chunk 里的 MoE 阶段 | ~204 ms | ~200 ms | 40 层 routed MoE |
+| 4096 token chunk 里的 GDN 阶段 | ~181 ms | ~146 ms | 30 层 GDN，含 WY、投影、norm/out |
+| 4096 token chunk 里的 QSA 阶段 | ~163 ms | ~144 ms | 10 层 QSA |
+| 多轮对话缓存命中 | — | 7702 token 前缀恢复约 47 ms | 第二轮带完整历史时 |
 
----
+decode 路径没有改。短/中/4.8K 三个 greedy prompt 优化前后输出逐 token 一致；4.8K 长 prompt 的 sparse 路径在上游本来就会因为 union hash 表顺序有轻微非确定性。
 
-## Core Architecture Highlights
+## 具体改了什么
 
-| Component | What It Does |
-| :--- | :--- |
-| **Static GPU Arena + CUDA/HIP Graphs** | Pre-allocates the entire VRAM budget once and freezes before capturing 40-layer `M=1`, speculative verify, and `B=1..8` batch graphs (zero runtime `cudaMalloc` jitter). |
-| **KVarN KV Cache (`kvarn-k4v2` / `k4v4`)** | Hadamard-rotated 4-bit Key / 2-bit or 4-bit Value tiles (`128`-tok tiles) fitting `250K–1M` QSA context on a single card with lossless recall. |
-| **Compact `PrefixRingCache` + Tail Snapshots** | Stores KVarN chunks compactly (`+88%` more chunks in RAM, `2.38x` less DMA), skips shared prefixes already in VRAM (`0.31 ms` 250K restore), and caches up to 12 sub-block tail snapshots + L3 NVMe spill (`--prefix-spill-dir`). |
-| **PHOTON-DSA v2 + LazyPHOTON** | Hierarchical `8x` prefill compression with exact front/system anchoring, structural segment budgets, attention trust bias, and on-demand decode tile refresh (`98.8%` Exact fidelity at `~2x–3x` prefill speed). |
-| **Speculative Decoding Suite** | Supports **DFly2** (`.hfd`), **DFlash-2** / **D-Spark** multi-branch trees, **Native EXL3 MTP** (`--mtp`), and n-gram drafting with 4-bucket context-adaptive throttling (`AdaptiveSpecController`). |
-| **Native PEFT QSA LoRA (`--lora`)** | Loads standard HF PEFT LoRA / rsLoRA (`F32`/`F16`/`BF16`, rank `1..128`) into the static arena, pre-rotates `o_proj` via WHT-128 at load time, and runs graph-safe batched `uint4` kernels. |
-| **3-Tier MoE Offload (`qwen4exp`)** | Keeps hot experts in VRAM, warm experts in RAM (`--moe-ram-gib`), and streams cold experts via barrier-free AVX2/AVX-512 CPU workers to serve 176B GGUF models on 24 GB VRAM. |
+### QSA prefill
 
----
+- 新增 `qsa_gqa8_prefill_kvarn_wmma_mq2_kernel`：把两个相邻 query 的 8 个 GQA head 打包进 WMMA 的 16 个 N 列，score 和 output 的 WMMA 指令数减半；默认 QG=4，也支持 QG=8 / QG=2。
+- RDNA4 上给 V 转置的 shared memory 写入加了行 stride 和列 chunk XOR swizzle，减少 bank conflict。
+- 新增 dense / sparse / K4V2 / K4V4 的 GPU parity 测试。
 
-## Best Recorded Speeds by GPU
+### MoE routed prefill
 
-Verified single-GPU measurements reported across releases, PRs, and [`reports/`](reports/). Want to add your card? Open a PR under `reports/<gpu-rig>/` with your exact launch command, benchmark script, and raw JSON outputs.
+- `moe_prefill_grouped_proj_t_kernel` 和 `moe_prefill_grouped_down_store_t_kernel` 支持 `NG=2`：512 线程、一个 block 覆盖 256 列，x operand 的重复读取减半。
+- up 投影和 SwiGLU × down_suh × WHT128 融进同一个 epilogue，去掉 `up_proj_f32` 的写回和重读。
+- M > 3072 时自动用 `TILE_M=160`，减少 M=4096 时专家拆任务导致的 4-bit 权重重复读；`s_w` 改成单缓冲，让 160 tile 还能保持 3 个 block 的占用。
+- 加了一个 MoE prefill 合成数据 parity 测试，NG=2 和融合路径与旧路径 bit-exact。
 
-### Qwen4-35B-A3B EXL3 4.0bpw (`nefon-serve`)
+### GDN prefill
 
-| GPU | Backend | Config / Power Limit | Best Cold Prefill (PHOTON) | Best Lossless Prefill | Best Decode (Code / Tree Spec) | Best Decode (Prose / General / Batch) | Source |
-| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :--- |
-| **AMD Radeon RX 7900 XTX** (24 GB, `gfx1100`, 96 CUs) | ROCm / HIP | PHOTON + KVarN K4V4/K4V2 + DFlash-2 / MTP `k=3` (`v0.4.13`) | **19,845 tok/s** (142.6K, 6/6 Needle) | **6,895.5 tok/s** (255K, K4V2, 36.4s) | **265.8 tok/s** (MTP `k=3`, incl. rank-32 LoRA) / **220.0 tok/s** (DFlash-2 tree) | **135.8 tok/s** M=1 / **555.2 tok/s** B=8 GPU (**403.9** SSE) / **146.6 tok/s** 4×35K agents | [PR #15](https://github.com/catonooka/nefon/pull/15), [#18](https://github.com/catonooka/nefon/pull/18)–[#21](https://github.com/catonooka/nefon/pull/21) |
-| **NVIDIA RTX 3090 Ti** (24 GB, `sm_86`) | CUDA | 350 W, PHOTON-DSA + DFly2 (`v0.4.1`) | **14,419 tok/s** (174K) | **~5,500–5,800 tok/s** (52K–137K) | **291.1 tok/s** (252–291) | **191.5 tok/s** (174–191) | [Report](reports/rtx3090ti-tr-pro-5975wx/README.md) ([PR #13](https://github.com/catonooka/nefon/pull/13)) |
-| **NVIDIA RTX 3090 Ti** (24 GB, `sm_86`) | CUDA | 225 W, PHOTON-DSA + DFly2 (`v0.4.1`) | **8,606 tok/s** (174K) | — | **198.2 tok/s** (179–198) | **134.4 tok/s** (130–134) | [Report](reports/rtx3090ti-tr-pro-5975wx/README.md) ([PR #13](https://github.com/catonooka/nefon/pull/13)) |
-| **NVIDIA RTX 3090** (24 GB, `sm_86`) | CUDA | PHOTON-DSA + DFly2 (`v0.2.5+`) | **11,750 tok/s** (205K) | **3,540 tok/s** (57.6K) | **256.3 tok/s** (mean 190.8) | **145.7 tok/s** (137K agent) | [PR #8](https://github.com/catonooka/nefon/pull/8), [PR #6](https://github.com/catonooka/nefon/pull/6), [PR #1](https://github.com/catonooka/nefon/pull/1) |
-| **AMD Radeon 890M** (Ryzen AI 9 HX 370, `gfx1150`, UMA) | ROCm / HIP | PHOTON-DSA-Fast + DFlash-2 + KVarN K4V4 (`v0.4.7`) | **1,553.6 tok/s** (up to 46.2K, 1M KV cap) | **486.3 tok/s** (4K) | **23.8 tok/s** (DFlash-2 greedy) | **30.1 tok/s** (DFlash-2 thinking; 19.7–23.3 long ctx) | [PR #9](https://github.com/catonooka/nefon/pull/9), [#10](https://github.com/catonooka/nefon/pull/10), [#12](https://github.com/catonooka/nefon/pull/12), [#15](https://github.com/catonooka/nefon/pull/15) |
+- 重写 WY chunk-state recurrence kernel：W / Q 整块搬进 shared，K_end 一次转置，循环里的 barrier 从每 chunk 约 25 次降到约 6 次。
+- 64×64 下三角求逆改成 256 线程/CTA，每个线程算的条目少一半。
+- prep kernel 预计算共享的 `exp(g)` / `exp(g_last-g)`。
+- 新增 prefill 专用 4-head/CTA 的 RMSNorm+WHT kernel，严格保持旧 kernel 的 reduction 和 WHT 顺序，和旧 kernel bit-exact。
 
-### Qwen3.8-Flash-Next 176B GGUF (`qwen4exp`, 3-Tier MoE Offload)
+### HyperConnections prefill
 
-| GPU | Backend | Config / Quant | Best Cold Prefill (PHOTON) | Best Lossless Prefill | Best Decode (M=1 / Spec / Batch) | Source |
-| :--- | :---: | :--- | :---: | :---: | :---: | :--- |
-| **AMD Radeon RX 7900 XTX** (24 GB VRAM + 62 GiB RAM, `gfx1100`) | ROCm / HIP | `IQ3_XXS` (75.8 GB), KVarN K4V4/K4V2 + PHOTON C=8/C=4 (`v0.4.9`) | **10,300 tok/s** (245K, 23.8s, 6/6 Needle) | **1,891 tok/s** (8K turbo) / **1,871 tok/s** (8K INT8) | **75 tok/s** M=1 / **123 tok/s** code-spec (turbo); **54.0–63.7 tok/s** at 245K; **76.3 tok/s** B=4 | [PR #16](https://github.com/catonooka/nefon/pull/16) |
+- 新增 `gr_up_mma_prefill_fused_kernel<64>`：把 up 投影和 4-head sigmoid 加权平均融进一个 WMMA kernel，省掉 `up_f16` 的写回重读；输出前保留和旧路径一致的 FP16 舍入。
+- 新增对应 parity 测试。
 
-### Inkling-2-Mini (`nefon-serve`, 48-pass Looped MoE)
+### PrefixRing / prefill 分块
 
-| GPU | Backend | Quant / Config | Best Cold Prefill (PHOTON C=4) | Best Lossless Prefill | Best Decode | Source |
-| :--- | :---: | :--- | :---: | :---: | :---: | :--- |
-| **AMD Radeon RX 7900 XTX** (24 GB, `gfx1100`, 96 CUs) | ROCm / HIP | EXL3 4.0bpw + Quest / K4V4 + D-Spark tree (`v0.4.7`) | **12,390 tok/s** (158K, 12.8s) | **4,027 tok/s** (158K INT8 Quest) / **2,425 tok/s** (158K K4V4) | **191.5 tok/s** (116–191.5 D-Spark tree; **89.7–95.3** M=1; **374.2** B=8 GPU / **245.6** SSE; **68.2** at 128K K4V4) | [PR #15](https://github.com/catonooka/nefon/pull/15) |
-| **NVIDIA RTX 3090** (24 GB, `sm_86`) | CUDA | EXL3 4.0bpw, 225 W, n-gram spec (`v0.4.1`) | **640.8 tok/s** (18.9K) | **254.0 tok/s** (1.5K) | **86.2 tok/s** code / **72.2 tok/s** prose | Maintainer baseline (`v0.4.1`) |
-| **AMD Radeon 890M** (`gfx1150`, UMA) | ROCm / HIP | EXL3 / GGUF + PHOTON + KVarN K4V4 + DFlash-2 (`v0.4.7`) | **1,254.8 tok/s** (up to 50.1K, 3/3 Needle) | — | **31.48 tok/s** short / **20.8–22.9 tok/s** flat up to 50K | [PR #11](https://github.com/catonooka/nefon/pull/11), [#12](https://github.com/catonooka/nefon/pull/12), [#15](https://github.com/catonooka/nefon/pull/15) |
+- 冷 prefill 在 `--prefill-chunk 4096` 下把两个 2048 ring block 合并成一个 4096 forward chunk；被跳过的 2048 边界补写 KV-only ring link，保持 hash chain 完整。
+- 新增持久 GPU staging 区 + 独立 capture stream，boundary / tail snapshot 的 D2H 改成异步，不再每次卡住 compute stream；restore / spill / clear 前等待 capture event。
+- tail snapshot 直接在 prompt 末尾捕获，不再为了尾部快照额外跑一次很小的 forward；真实多轮对话下一轮可以恢复完整 7702 token。
+- 修了 `ROADMAP.md` 里一些旧笔记；删除了之前不属于代码问题的功率条目。
 
----
+## 编译
 
-## Repository Map (For Contributors & Coding Agents)
-
-> Coding agents: read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) before modifying kernels or opening PRs.
-
-```text
-nefon/                       Active C++20/CUDA/HIP engine (nefon-serve, zero Python runtime)
-  CMakeLists.txt             Build config (CUDA default, -DNEFON_USE_HIP=ON for AMD ROCm)
-  README.md                  Full CLI flags, prefill profiles, API examples & metrics
-  include/                   Headers, CLI parser (serve_cli.hpp), KVarN, hip_compat/
-  csrc/
-    runtime/                 HyperFoldEngine, StaticGpuArena, ModelWeights, PrefixRingCache, DMA
-    attention/               QSA sparse attention + LoRA, GatedDeltaNet, PLE Engram, Tier-2 KV
-    exl3_sm86/               EXL3 trellis prefill GEMM, MoE verify, fused HC RMSNorm + WHT-128
-    photon/                  Post-L2 PHOTON chunker and adapter loader
-    spec_decode/             Sampler (248K), Native MTP drafter, DFly2 graph runner
-    inkling2/                Native Inkling-2-Mini 48-pass Looped MoE engine + D-Spark/DFlash-2
-    qwen4exp/                Native Qwen3.8-Flash-Next 176B GGUF engine + 3-tier MoE offload
-    multimodal/              Vision tower & video ingestion
-    tokenizer/               Qwen4 tiktoken/PCRE2 tokenizer & chat/tool encoder
-    server/                  OpenAI + Anthropic HTTP/SSE server & embedded Web UI
-  tests/                     21 CTest suites (CPU + GPU parity, no model weights required)
-ROADMAP.md                   Tracked architecture & experiment roadmap (Issues #24-#38)
-CONTRIBUTING.md              PR rules & mandatory quality gates (CTest, KL, Copy-Context, Tool-Call)
-AGENTS.md                    Quick-reference invariants & commands for AI coding agents
-reports/                     Community single-GPU hardware benchmark reports
-docs/LEGACY_DSPINE.md        Legacy Track: original Qwen3.8-27B Python DSpine campaign (engine/, serve/, benches/)
-REPORT.md / RESEARCH.md      Deep campaign logs and sourced architecture analyses
-```
-
-Run the full weight-free test suite after any build:
+需要 ROCm（HIP）、CMake >= 3.24、C++20 编译器、`libpcre2-dev`、`pkg-config`。
 
 ```bash
-ctest --test-dir nefon/build --output-on-failure -LE model
+cd nefon-r9700
+
+cmake -S nefon -B nefon/build-r9700 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DNEFON_USE_HIP=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1201
+
+cmake --build nefon/build-r9700 -j$(nproc)
 ```
 
----
+生成的可执行文件是 `nefon/build-r9700/nefon-serve`。
 
-## Legacy Track (`Qwen3.8-27B` Python DSpine)
+## 启动
 
-This repository originated as `Dspine-senorita`, a measured speculative decoding campaign for **Qwen3.8-27B EXL3 4.0bpw-h8** on a single RTX 3090 built on top of `exllamav3` (`engine/`, `serve/`, `benches/`). All original results, accepted/rejected levers, and quick-start instructions are preserved in [docs/LEGACY_DSPINE.md](docs/LEGACY_DSPINE.md) and [REPORT.md](REPORT.md).
+直接跑：
 
----
+```bash
+./start-nefon.sh
+```
 
-## Contributors
+脚本默认找 `nefon/build-r9700/nefon-serve`，找不到会再试 `nefon/build-hip-r9700/nefon-serve`。模型目录默认是仓库根目录下的 `model/`。然后访问：
 
-Thank you to everyone who has contributed code, kernels, tooling, and hardware reports to Nefon (see [ROADMAP.md](ROADMAP.md) for open architecture tasks and [CONTRIBUTING.md](CONTRIBUTING.md) for PR guidelines and quality gates):
+- Web UI：`http://127.0.0.1:1234/`
+- OpenAI：`http://127.0.0.1:1234/v1/chat/completions`
+- Anthropic：`http://127.0.0.1:1234/v1/messages`
 
-| Contributor | GitHub | Key Contributions |
-| :--- | :--- | :--- |
-| **Cato Nooka** | [@catonooka](https://github.com/catonooka) | Project creator & maintainer; native CUDA EXL3 engine (`nefon-serve`), Qwen4-35B-A3B & Qwen3.8-27B EXL3 4.0bpw quantizations, PHOTON v3 & DFly2 adapters, PHOTON-DSA v2, Hermes tool-calling parity |
-| **Alexander Bokovoy** | [@abbra](https://github.com/abbra) | AMD ROCm/HIP backend (`gfx1100`/`gfx1150` RDNA3/3.5 zero-spill WMMA & Quest sparse kernels), native DFlash-2 & embedded EXL3 D-Spark drafters with multi-branch tree verify, native Inkling-2-Mini engine, native **Qwen3.8-Flash-Next 176B** GGUF engine (`qwen4exp`, 19 GGML quant kernels, 3-tier VRAM/RAM/NVMe MoE offload, Vision `mmproj`, hybrid GGUF drafters), KVarN KV cache (`kvarn-k4v2`/`kvarn-k4v4`), continuous batching (`--max-batch 1..8`), embedded Web UI & chat tools, SSD `mmap` memory savings, `/metrics` ([PR #2](https://github.com/catonooka/nefon/pull/2), [#9](https://github.com/catonooka/nefon/pull/9), [#10](https://github.com/catonooka/nefon/pull/10), [#11](https://github.com/catonooka/nefon/pull/11), [#12](https://github.com/catonooka/nefon/pull/12), [#15](https://github.com/catonooka/nefon/pull/15), [#16](https://github.com/catonooka/nefon/pull/16)) |
-| **Benjamin Hornung** | [@BenjaminHornung](https://github.com/BenjaminHornung) | 4-bucket `AdaptiveSpecController` & RDNA3 `spec/M1` tuning; compact KVarN `PrefixRingCache` slots (+88% capacity), zero-copy VRAM prefix skip, batched DMA & sub-block tail snapshots; HIP RDNA3/4 QSA WMMA fused indexer, Union8 mask-grouping, reg-FP16 `dot2` scorer & `Q_F16_DIRECT`; HIP GDN prefill fusions, single-pass HC RMSNorm, multi-WHT, EXL3/MoE prefetch & MTP norm+WHT; native PEFT QSA LoRA (`--lora`, `--lora-scale`) with batched `uint4` decode & pre-rotated `o_proj` ([PR #17](https://github.com/catonooka/nefon/pull/17), [#18](https://github.com/catonooka/nefon/pull/18), [#19](https://github.com/catonooka/nefon/pull/19), [#20](https://github.com/catonooka/nefon/pull/20), [#21](https://github.com/catonooka/nefon/pull/21)) |
-| **Yuriy Filatov** | [@yf](https://github.com/yf) | Configurable `--prefix-ring-gib` & `--photon-front-exact`, PHOTON PrefixRing caching, end-to-end multimodal vision/video pipeline, PHOTON eval harness & CUDA test guards, L2/L3 NVMe prefix disk spill & self-eviction fix ([PR #1](https://github.com/catonooka/nefon/pull/1), [#3](https://github.com/catonooka/nefon/pull/3), [#7](https://github.com/catonooka/nefon/pull/7), [#8](https://github.com/catonooka/nefon/pull/8)) |
-| **Tai** | [@taiveo3au-netizen](https://github.com/taiveo3au-netizen) | 1× RTX 3090 Ti / Threadripper PRO 5975WX community hardware report (225 W vs 350 W power scaling, cold prefill up to 174K, multi-turn TTFT, multi-needle recall) ([PR #13](https://github.com/catonooka/nefon/pull/13)) |
+## 测试和验证
 
-## Credits
+```bash
+# 非模型测试
+ctest --test-dir nefon/build-r9700 --output-on-failure -LE model
 
-- **[turboderp](https://github.com/turboderp) and the [exllamav3](https://github.com/turboderp/exllamav3) contributors** — EXL3 quantization format (`mul1` codebook, WHT-128 Hadamard transforms) and reference specifications implemented natively in `nefon/`.
-- **Qwen Team (Alibaba Cloud)** — Qwen4-35B-A3B, Qwen3.8-Flash-Next 176B, and Qwen3.8-27B architectures.
-- **Tencent's DSpine & [AngelSlim](https://github.com/Tencent/AngelSlim) teams** — DSpine ([arXiv:2609.36173](https://arxiv.org/abs/2609.36173)) and AngelSpec / DFly speculative decoding lineage.
-- **[z-lab](https://github.com/z-lab/dflash)** — DFlash / DFlash2 block-diffusion drafter architecture.
-- **Fujitsu / PHOTON authors** (Ichikawa et al.), **Flash Linear Attention** ([fla-org/flash-linear-attention](https://github.com/fla-org/flash-linear-attention)), **Leviathan et al.** ([arXiv:2211.17192](https://arxiv.org/abs/2211.17192)), **Xiao et al.** (StreamingLLM, [arXiv:2309.17453](https://arxiv.org/abs/2309.17453)), **Fu et al.** (LazyLLM, [arXiv:2407.14057](https://arxiv.org/abs/2407.14057)), and third-party libraries ([cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [BLAKE3](https://github.com/BLAKE3-team/BLAKE3), [PCRE2](https://github.com/PCRE2Project/pcre2)) — see [nefon/README.md#credits--acknowledgments](nefon/README.md#credits--acknowledgments) for full attribution.
+# GPU parity（也可以单独跑）
+./nefon/build-r9700/test_hip_qsa_parity
+./nefon/build-r9700/test_hip_fused_parity
+./nefon/build-r9700/test_prefix_ring_cache
+```
 
-## License
+当前这台 R9700 上 `ctest -LE model` 是 23/24 通过。唯一失败的是既有 `kvarn_kv` 用例：D=256 时 `K_rel≈0.178`，测试要求 `<0.12`，这个用例和本次改动无关。`hip_qsa_parity`、`hip_fused_parity`（35/35）、`prefix_ring_cache`（167/167）都通过。
 
-MIT — see [LICENSE](LICENSE). No model weights or adapter binaries are included in this repository.
+服务跑起来后可以跑实时质量检查：
+
+```bash
+python3 quality_gates.py
+```
+
+它会检查 tool call 是否返回合法 JSON、多轮 follow-up 是否能带出 needle、复制上下文是否逐字正确。
+
+1M context 配置下 QSA KV 池实际可用 `1,131,008` token（>= 1,048,576）；vision tower 在启动时正常加载。
+
+## 目录说明
+
+- `nefon/`：上游引擎源码，本项目主要在这里改 kernel 和 runtime
+- `nefon/csrc/attention/qsa_paged_int8.cu`：QSA / KVarN prefill attention
+- `nefon/csrc/exl3_sm86/gemm_trellis_prefill.cu`：MoE prefill、EXL3 线性层
+- `nefon/csrc/attention/gated_deltanet_verify.cu`：GDN WY / norm
+- `nefon/csrc/exl3_sm86/fused_hc_rmsnorm_wht128.cu`：HyperConnections
+- `nefon/csrc/runtime/prefix_ring_cache.cu`、`engine.cu`：PrefixRing 和 prefill 调度
+- `nefon/tests/`：CTest / GPU parity 测试
+- `start-nefon.sh`：R9700 一键启动脚本
+- `quality_gates.py`：实时 tool call / verbatim copy 检查
+- `bench_ctx.sh`：发长 prompt 并看服务端日志的简单脚本
+
+## 上游和许可
+
+- 上游项目：[catonooka/nefon](https://github.com/catonooka/nefon)
+- 本项目基于上游 `v0.4.13` 之后的内容修改，保留原来的 MIT License 和版权声明（Copyright (c) 2026 catonooka）。本项目新增修改同样按 MIT 发布。
+- 上游完整模型矩阵、PHOTON、DFly2、MTP、LoRA、Qwen3.8-Flash-Next 等文档请看 `nefon/README.md` 和上游仓库。

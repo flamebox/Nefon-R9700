@@ -98,24 +98,21 @@ Current time split (4091-token single chunk, approx.): QSA 165 ms, routed MoE 21
 
 **Next experiments (priority order):**
 
-1. **Unlock GPU power cap (system check first, no code change)**
-   - `amd-smi static -l` shows `SOCKET_POWER_LIMIT: 210 W` while `MAX_POWER_LIMIT: 330 W`; prefill is already drawing 209 W and `THROTTLE_STATUS: THROTTLED`.
-   - Try `sudo amd-smi set -g 0 -o 330 ppt0` and re-measure; expected +10–20% on compute-bound GEMM/WMMA stages.
-2. **MoE routed prefill traffic / occupancy (~213 ms -> target <100 ms)**
+1. **MoE routed prefill traffic / occupancy (~213 ms -> target <100 ms)**
    - Current gate/up `TILE_M=128` blocks re-read each token's `x_gate_rot`/`x_up_rot` 4x (once per 128-col N block); down re-reads `h_down_rot` 16x. This intermediate traffic dominates alongside 4-bit `mul1` decode.
    - Add `N_GROUPS=2` projection/down kernels: each warp owns two 16-col N tiles, shares one x operand load and accumulator budget, halves x traffic (grid.x halves). Evaluate `TILE_M=128, NG=2` (64+64 accum floats) vs `TILE_M=64`.
    - Consider fusing pre-WHT gather/rotate into the projection load or writing FP16 (not FP32) `gate_proj/up_proj` intermediates to halve intermediate traffic; re-check KL.
-3. **QSA KVarN attention (~165 ms -> target <80 ms)**
+2. **QSA KVarN attention (~165 ms -> target <80 ms)**
    - `QG=4` already shares K/V dequant across 4 queries. Next: pair-pack two queries' 8 GQA heads into the 16 valid WMMA N columns (QG=8 = 4 pairs per CTA, 512/1024 threads), halving score/output WMMA and epilogue/softmax work per query.
    - Reuse existing `qsa_build_union8_kernel` for sparse union masks; dense groups use shared contiguous tiles.
    - Investigate `TILE_T=64` with QG=2/pair packing once shared-memory footprint (`<=64 KiB/block`) allows.
-4. **GDN WY prefill (~70 ms) + out_proj/norm**
+3. **GDN WY prefill (~70 ms) + out_proj/norm**
    - WY per layer at M=4091: prep 0.56 ms, kk_qk 0.30 ms, invert 0.53 ms, v/k solve 0.24 ms, recurrence/intra 0.74 ms. Optimize `gdn_wy_invert_tril_64x64_kernel` and `gdn_wy_state_recurrence_wmma_kernel` for RDNA4, and evaluate fusing out_proj + Sigmoid-GatedRMSNorm epilogue.
-5. **HyperConnections (~107 ms)**
+4. **HyperConnections (~107 ms)**
    - Per mix norm/inject is memory-bound (~0.6 ms × 80 mixes): streams FP32 read/write + 16–64 KiB weight re-reads per token. Fuse norm/residual into adjacent kernels or cache weights per multi-token CTA without regressing occupancy.
-6. **Keep PrefixRing without 2048 chunk splitting**
+5. **Keep PrefixRing without 2048 chunk splitting**
    - Allow `--prefill-chunk 4096` to capture a 4096 boundary while retaining PrefixRing tail snapshots; compute skipped 2048 hash chain blocks for correct parent/child hash lineage, or optionally only capture 4096-aligned boundaries for >=8K sessions. Avoid 2048 split for single 4K prompt while retaining cross-turn restore.
-7. **Prewarm hipBLAS batched-GEMM paths at engine init**
+6. **Prewarm hipBLAS batched-GEMM paths at engine init**
    - Removes the ~250 ms first-prefill rocBLAS init spike (4.3k -> 5.9k tok/s on first request).
 
 **Quality / verification gates for every step:** CTest GPU parity (`hip_fused_parity`, `hip_qsa_parity`, `qsa_lora`, `ggml_quants`, `inkling2_moe`, `hip_primitives`), KL divergence vs current baseline, verbatim copy-context, live multi-turn tool-call, 1M-context capacity, and image inference.

@@ -629,6 +629,21 @@ void test_gdn_prefill_fusion_parity() {
     check_parity("GDN prefill updated gdn_state vs baseline", state_stats, false, 1e-5f, 1e-5f);
 }
 
+void test_moe_prefill_ng_parity() {
+    const int rc = run_moe_prefill_ng_parity_test(nullptr);
+    check(rc == 0, "MoE prefill NG=2 + fused up/SwiGLU parity");
+}
+
+void test_gdn_norm_warp_parity() {
+    const int rc = run_gdn_norm_warp_parity_test(nullptr);
+    check(rc == 0, "GDN warp-per-head prefill norm parity");
+}
+
+void test_hc_up_fused_parity() {
+    const int rc = run_hc_up_fused_parity_test(nullptr);
+    check(rc == 0, "HC fused up-projection + sigmoid mean parity");
+}
+
 } // namespace
 
 int main() {
@@ -638,6 +653,9 @@ int main() {
         test_multi_wht_pair_parity();
         test_mtp_norm_wht_parity();
         test_gdn_prefill_fusion_parity();
+        test_moe_prefill_ng_parity();
+        test_gdn_norm_warp_parity();
+        test_hc_up_fused_parity();
     } catch (const std::exception& e) {
         std::printf("[FAIL] uncaught exception: %s\n", e.what());
         return 1;

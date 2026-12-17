@@ -4,6 +4,9 @@
 #include "arena_allocator.cuh"
 
 #include <cmath>
+#include <cstdio>
+#include <vector>
+#include <algorithm>
 #include <type_traits>
 #include <utility>
 #include <cstdlib>
@@ -814,6 +817,8 @@ void gdn_wy_norm_prep_kernel(
 
     __shared__ float s_g[C];
     __shared__ float s_beta[C];
+    __shared__ float s_expg[C];
+    __shared__ float s_expend[C];
     __shared__ float s_red[4][2];
     __shared__ float s_norm[2];
 
@@ -829,6 +834,11 @@ void gdn_wy_norm_prep_kernel(
             s_g[t] = g_acc;
         }
         decay_chunk_out[ch_idx] = expf(g_acc);
+        const float g_last_p = s_g[C - 1];
+        for (int t = 0; t < C; ++t) {
+            s_expg[t]   = expf(s_g[t]);
+            s_expend[t] = expf(g_last_p - s_g[t]);
+        }
     }
     __syncthreads();
 
@@ -883,8 +893,8 @@ void gdn_wy_norm_prep_kernel(
         kv *= s_norm[1];
         const float gt = s_g[t];
         const float bt = s_beta[t];
-        const float exp_gt = expf(gt);
-        const float exp_end = expf(g_last - gt);
+        const float exp_gt = s_expg[t];
+        const float exp_end = s_expend[t];
 
         q_norm_out[off]   = to_gemm(qv);
         k_norm_out[off]   = to_gemm(kv);
@@ -1056,7 +1066,7 @@ void gdn_wy_conv_norm_prep_fused_kernel(
 //   - Overwrites kk_to_ainv in-place with M so Tensor-Core cuBLAS computes U = M @ V_scaled, W = M @ K_scaled!
 // Grid: (num_chunks, 32 V-heads), 128 threads/CTA (4 warps/CTA -> 4 CTAs/SM!)
 template <bool IN_FP16 = false>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(256)
 void gdn_wy_invert_tril_64x64_kernel(
     float* __restrict__ kk_to_ainv,       // [num_chunks, 32, 64, 64] KK -> A_inv in-place (or nullptr when IN_FP16)
     float* __restrict__ qk_to_lintra,     // [num_chunks, 32, 64, 64] QK -> L_intra in-place (or nullptr when IN_FP16)
@@ -1084,7 +1094,7 @@ void gdn_wy_invert_tril_64x64_kernel(
 
     // 0. Mask L_intra in-place and populate s_M = I + A (unit lower triangular)
     const size_t sq_base = ch_idx * C * C;
-    for (int idx = tid; idx < C * C; idx += 128) {
+    for (int idx = tid; idx < C * C; idx += 256) {
         const int i = idx >> 6;
         const int j = idx & 63;
         if (i >= j) {
@@ -1125,20 +1135,20 @@ void gdn_wy_invert_tril_64x64_kernel(
     }
     __syncthreads();
 
-    // 2. Merge 16x16 -> 32x32: M10 = -M11 @ A10 @ M00 (threads 0..63) and M32 = -M33 @ A32 @ M22 (threads 64..127)
+    // 2. Merge 16x16 -> 32x32: M10 = -M11 @ A10 @ M00 and M32 = -M33 @ A32 @ M22 (256 threads x 2 entries)
     {
-        const int half_id = tid >> 6; // 0 -> (1,0), 1 -> (3,2)
-        const int ltid    = tid & 63; // 0..63 -> 4 entries of 16x16!
-        const int row_base = (half_id == 0) ? 16 : 48;
-        const int col_base = (half_id == 0) ? 0  : 32;
-        const int t_row_off = half_id * 16;
 
         // 2a: T = A_off @ M_top_diag
         #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int id = p * 64 + ltid;
-            const int r  = id >> 4; // 0..15
-            const int c  = id & 15; // 0..15
+        for (int p = 0; p < 2; ++p) {
+            const int id = p * 256 + tid;
+            const int half_id = id >> 8;
+            const int rem = id & 255;
+            const int r  = rem >> 4;
+            const int c  = rem & 15;
+            const int row_base = (half_id == 0) ? 16 : 48;
+            const int col_base = (half_id == 0) ? 0 : 32;
+            const int t_row_off = half_id * 16;
             float acc = 0.0f;
             for (int k = c; k < 16; ++k) {
                 acc = fmaf(s_M[row_base + r][col_base + k], s_M[col_base + k][col_base + c], acc);
@@ -1149,10 +1159,15 @@ void gdn_wy_invert_tril_64x64_kernel(
 
         // 2b: M_off = -M_bot_diag @ T
         #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int id = p * 64 + ltid;
-            const int r  = id >> 4;
-            const int c  = id & 15;
+        for (int p = 0; p < 2; ++p) {
+            const int id = p * 256 + tid;
+            const int half_id = id >> 8;
+            const int rem = id & 255;
+            const int r  = rem >> 4;
+            const int c  = rem & 15;
+            const int row_base = (half_id == 0) ? 16 : 48;
+            const int col_base = (half_id == 0) ? 0 : 32;
+            const int t_row_off = half_id * 16;
             float acc = 0.0f;
             for (int k = 0; k <= r; ++k) {
                 acc = fmaf(s_M[row_base + r][row_base + k], s_T[t_row_off + k][c], acc);
@@ -1162,14 +1177,14 @@ void gdn_wy_invert_tril_64x64_kernel(
     }
     __syncthreads();
 
-    // 3. Merge 32x32 -> 64x64: M_bl = -M_bot @ A_bl @ M_top (all 128 threads x 8 entries = 1024!)
+    // 3. Merge 32x32 -> 64x64: M_bl = -M_bot @ A_bl @ M_top (256 threads x 4 entries)
     {
         // 3a: T_bl = A_bl[32..63, 0..31] @ M_top[0..31, 0..31]
         #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            const int id = p * 128 + tid;
-            const int r  = id >> 5; // 0..31
-            const int c  = id & 31; // 0..31
+        for (int p = 0; p < 4; ++p) {
+            const int id = p * 256 + tid;
+            const int r  = id >> 5;
+            const int c  = id & 31;
             float acc = 0.0f;
             for (int k = c; k < 32; ++k) {
                 acc = fmaf(s_M[32 + r][k], s_M[k][c], acc);
@@ -1180,8 +1195,8 @@ void gdn_wy_invert_tril_64x64_kernel(
 
         // 3b: M_bl = -M_bot[32..63, 32..63] @ T_bl[0..31, 0..31]
         #pragma unroll
-        for (int p = 0; p < 8; ++p) {
-            const int id = p * 128 + tid;
+        for (int p = 0; p < 4; ++p) {
+            const int id = p * 256 + tid;
             const int r  = id >> 5;
             const int c  = id & 31;
             float acc = 0.0f;
@@ -1194,7 +1209,7 @@ void gdn_wy_invert_tril_64x64_kernel(
     __syncthreads();
 
     // 4. Write exact 64x64 inverse M back into kk_to_ainv (or directly as FP16 on HIP!)
-    for (int idx = tid; idx < C * C; idx += 128) {
+    for (int idx = tid; idx < C * C; idx += 256) {
         const int i = idx >> 6;
         const int j = idx & 63;
         if (ainv_f16 != nullptr) ainv_f16[sq_base + idx] = __float2half(s_M[i][j]);
@@ -1512,18 +1527,18 @@ void gdn_wy_state_recurrence_wmma_kernel(
     const int lane   = tid & 31;    // 0..31
     const int l16    = lane & 15;   // 0..15
     const int hi     = lane >> 4;   // 0..1
-    const int warp_r = warp >> 1;   // 0..3 -> t_w = warp_r*16, k_w = warp_r*32
-    const int warp_v = warp & 1;    // 0..1 -> v_w = warp_v*32 (2 WMMA tiles of 16)
+    const int warp_r = warp >> 1;   // 0..3
+    const int warp_v = warp & 1;    // 0..1
     const int t_w    = warp_r * 16;
     const int k_w    = warp_r * 32;
     const int v_w    = warp_v * 32;
 
-    // 32.8 KiB LDS: s_ST[64][136] (17,408 B) + s_DeltaT[64][72] (9,216 B) + work (6,144 B)
+    // 17.4 KiB + 9.2 KiB + 18.4 KiB = 45.0 KiB LDS (single wave of 64 CTAs -> no occupancy cost)
     __shared__ half s_ST[64][136];
     __shared__ half s_DeltaT[64][72];
     union WorkSmem {
-        half A[64][40];   // 5,120 B (16B-aligned rows of 32 halfs + pad)
-        half KT[128][24]; // 6,144 B (16B-aligned rows of 16 halfs + pad)
+        half WQ[64][136];   // full W_c or Q_scaled_c [64 tokens][128 dims]
+        half KT[128][72];   // transposed K_end_c [128 dims][64 tokens]
     };
     __shared__ WorkSmem s_work;
 
@@ -1548,10 +1563,21 @@ void gdn_wy_state_recurrence_wmma_kernel(
         __syncthreads();
     };
 
-    load_s_from_in();
+    // Load [64][128] FP16 matrix from global into s_work.WQ (stride 136).
+    auto load_mat_wq = [&](const half* src) {
+        const int r0 = tid >> 2;        // 0..63
+        const int c8 = (tid & 3) * 8;   // 0,8,16,24 ... but need 128 cols -> 4 loads per row group
+        // 256 threads each load 4 uint4 = 32 halfs -> 64*128 = 8192 halfs
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int col = p * 32 + c8;
+            *reinterpret_cast<uint4*>(&s_work.WQ[r0][col]) =
+                __ldg(reinterpret_cast<const uint4*>(src + static_cast<size_t>(r0) * D + col));
+        }
+        __syncthreads();
+    };
 
-    const int ld_r  = tid >> 2;      // 0..63
-    const int ld_c8 = (tid & 3) * 8; // 0, 8, 16, 24
+    load_s_from_in();
 
     for (int c = 0; c < num_chunks; ++c) {
         if (c > 0 && ((span_reset_mask >> c) & 1u) != 0u) {
@@ -1567,29 +1593,21 @@ void gdn_wy_state_recurrence_wmma_kernel(
         float*       o_ptr    = o_chunks      + mat_base;
 
         // 1. Delta_c[64, 64] = U_c[64, 64] - W_c[64, 128] @ S[128, 64]
+        load_mat_wq(w_ptr);
         wmma_fv8_t wacc[2] = {
             wmma_fv8_t{0,0,0,0,0,0,0,0},
             wmma_fv8_t{0,0,0,0,0,0,0,0}
         };
-        #pragma unroll 1
-        for (int kb = 0; kb < D; kb += 32) {
-            *reinterpret_cast<uint4*>(&s_work.A[ld_r][ld_c8]) =
-                __ldg(reinterpret_cast<const uint4*>(w_ptr + static_cast<size_t>(ld_r) * D + kb + ld_c8));
-            __syncthreads();
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int kl = ks * 16;
+            const wmma_hv_t af = ld_wmma_hv(&s_work.WQ[t_w + l16][kl], hi);
             #pragma unroll
-            for (int ks = 0; ks < 2; ++ks) {
-                const int kl = ks * 16;
-                const int kg = kb + kl;
-                const wmma_hv_t af = ld_wmma_hv(&s_work.A[t_w + l16][kl], hi);
-                #pragma unroll
-                for (int ni = 0; ni < 2; ++ni) {
-                    const wmma_hv_t bf = ld_wmma_hv(&s_ST[v_w + ni * 16 + l16][kg], hi);
-                    wacc[ni] = wmma_f16_f32_16x16x16(af, bf, wacc[ni]);
-                }
+            for (int ni = 0; ni < 2; ++ni) {
+                const wmma_hv_t bf = ld_wmma_hv(&s_ST[v_w + ni * 16 + l16][kl], hi);
+                wacc[ni] = wmma_f16_f32_16x16x16(af, bf, wacc[ni]);
             }
-            __syncthreads();
         }
-
         #pragma unroll
         for (int ni = 0; ni < 2; ++ni) {
             const int vc = v_w + ni * 16 + l16;
@@ -1603,29 +1621,22 @@ void gdn_wy_state_recurrence_wmma_kernel(
                 d_ptr[static_cast<size_t>(tr) * D + vg] = dh;
             }
         }
+        __syncthreads(); // DeltaT complete; WQ free to reuse
 
         // 2. O_inter_c[64, 64] = Q_scaled_c[64, 128] @ S[128, 64]
+        load_mat_wq(q_ptr);
         wacc[0] = wmma_fv8_t{0,0,0,0,0,0,0,0};
         wacc[1] = wmma_fv8_t{0,0,0,0,0,0,0,0};
-        #pragma unroll 1
-        for (int kb = 0; kb < D; kb += 32) {
-            *reinterpret_cast<uint4*>(&s_work.A[ld_r][ld_c8]) =
-                __ldg(reinterpret_cast<const uint4*>(q_ptr + static_cast<size_t>(ld_r) * D + kb + ld_c8));
-            __syncthreads();
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int kl = ks * 16;
+            const wmma_hv_t af = ld_wmma_hv(&s_work.WQ[t_w + l16][kl], hi);
             #pragma unroll
-            for (int ks = 0; ks < 2; ++ks) {
-                const int kl = ks * 16;
-                const int kg = kb + kl;
-                const wmma_hv_t af = ld_wmma_hv(&s_work.A[t_w + l16][kl], hi);
-                #pragma unroll
-                for (int ni = 0; ni < 2; ++ni) {
-                    const wmma_hv_t bf = ld_wmma_hv(&s_ST[v_w + ni * 16 + l16][kg], hi);
-                    wacc[ni] = wmma_f16_f32_16x16x16(af, bf, wacc[ni]);
-                }
+            for (int ni = 0; ni < 2; ++ni) {
+                const wmma_hv_t bf = ld_wmma_hv(&s_ST[v_w + ni * 16 + l16][kl], hi);
+                wacc[ni] = wmma_f16_f32_16x16x16(af, bf, wacc[ni]);
             }
-            __syncthreads();
         }
-
         #pragma unroll
         for (int ni = 0; ni < 2; ++ni) {
             const int vc = v_w + ni * 16 + l16;
@@ -1636,8 +1647,24 @@ void gdn_wy_state_recurrence_wmma_kernel(
                 o_ptr[static_cast<size_t>(tr) * D + vg] = wacc[ni][i];
             }
         }
+        __syncthreads(); // WQ free for KT transpose
 
         // 3. S[128, 64] = decay_c * S[128, 64] + K_end_c^T[128, 64] @ Delta_c[64, 64]
+        //    Transpose all 64 tokens of K_end into s_work.KT once -> no inner-loop barriers.
+        {
+            const int t_loc = tid >> 4;       // 0..15
+            const int k8    = (tid & 15) * 8; // 0..120
+            #pragma unroll
+            for (int tb = 0; tb < 4; ++tb) {
+                const uint4 kv = __ldg(reinterpret_cast<const uint4*>(
+                    k_ptr + static_cast<size_t>(tb * 16 + t_loc) * D + k8));
+                const half* kh = reinterpret_cast<const half*>(&kv);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    s_work.KT[k8 + j][tb * 16 + t_loc] = kh[j];
+                }
+            }
+        }
         const float dec = __ldg(decay_ch + ch_idx);
         #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
@@ -1647,29 +1674,20 @@ void gdn_wy_state_recurrence_wmma_kernel(
                 for (int i = 0; i < 8; ++i) s_wreg[mi][ni][i] *= dec;
             }
         }
+        __syncthreads();
 
-        #pragma unroll 1
-        for (int tb = 0; tb < C; tb += 16) {
-            const int t_loc = tid >> 4;       // 0..15
-            const int k8    = (tid & 15) * 8; // 0..120
-            const uint4 kv = __ldg(reinterpret_cast<const uint4*>(
-                k_ptr + static_cast<size_t>(tb + t_loc) * D + k8));
-            const half* kh = reinterpret_cast<const half*>(&kv);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                s_work.KT[k8 + j][t_loc] = kh[j];
-            }
-            __syncthreads();
+        #pragma unroll
+        for (int tb = 0; tb < 4; ++tb) {
+            const int t_off = tb * 16;
             #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
-                const wmma_hv_t af = ld_wmma_hv(&s_work.KT[k_w + mi * 16 + l16][0], hi);
+                const wmma_hv_t af = ld_wmma_hv(&s_work.KT[k_w + mi * 16 + l16][t_off], hi);
                 #pragma unroll
                 for (int ni = 0; ni < 2; ++ni) {
-                    const wmma_hv_t bf = ld_wmma_hv(&s_DeltaT[v_w + ni * 16 + l16][tb], hi);
+                    const wmma_hv_t bf = ld_wmma_hv(&s_DeltaT[v_w + ni * 16 + l16][t_off], hi);
                     s_wreg[mi][ni] = wmma_f16_f32_16x16x16(af, bf, s_wreg[mi][ni]);
                 }
             }
-            __syncthreads();
         }
 
         // Refresh s_ST for next chunk
@@ -1870,7 +1888,7 @@ static void launch_gdn_wy_prefill(
 
     if (do_prof_wy) cudaEventRecord(we2, stream);
     // 3. FLA 4-Level Block Inverse M = (I + A)^(-1) [64x64] -> direct FP16 ainv_f16 & lintra_f16!
-    gdn_wy_invert_tril_64x64_kernel<true><<<dim3(num_chunks, 32), 128, 0, stream>>>(
+    gdn_wy_invert_tril_64x64_kernel<true><<<dim3(num_chunks, 32), 256, 0, stream>>>(
         nullptr, nullptr, g_cum, beta_chunk, ainv_f16, lintra_f16);
 
     if (do_prof_wy) cudaEventRecord(we3, stream);
@@ -1973,7 +1991,7 @@ static void launch_gdn_wy_prefill(
         total_ch, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
     // 3. FLA 4-Level Block Inverse M = (I + A)^(-1) [64x64] + Tensor-Core U = M @ V_scaled, W = M @ K_scaled!
-    gdn_wy_invert_tril_64x64_kernel<<<dim3(num_chunks, 32), 128, 0, stream>>>(
+    gdn_wy_invert_tril_64x64_kernel<<<dim3(num_chunks, 32), 256, 0, stream>>>(
         kk_ainv, qk_lintra, g_cum, beta_chunk);
 
     // q_norm & k_norm are now dead -> reuse as u_solved and w_solved (ZERO extra scratch!)
@@ -2125,6 +2143,79 @@ void gdn_sigmoid_gated_rmsnorm_wht_kernel(
         ov.x = *reinterpret_cast<const uint32_t*>(&h0);
         ov.y = *reinterpret_cast<const uint32_t*>(&h1);
         *reinterpret_cast<uint2*>(out_f16 + (static_cast<size_t>(m) * 32 + vh) * 128 + col4) = ov;
+    }
+}
+
+
+// Prefill multi-head GDN Sigmoid-Gated RMSNorm + WHT128(out_proj.suh).
+// 128 threads/CTA process 4 V-heads (each head uses the exact legacy 128-thread
+// reduction + WHT order, so outputs are bit-identical to the decode kernel) while
+// cutting CTA count 4x and keeping the WHT warp busy across heads.
+__global__ __launch_bounds__(128)
+void gdn_sigmoid_gated_rmsnorm_wht_prefill_kernel(
+    const float* __restrict__ core,    // [M, 32, 128] FP32 or chunked
+    const float* __restrict__ z,       // [M, 32, 128] FP32
+    const float* __restrict__ norm_w,  // [128] FP32
+    const half* __restrict__ out_suh,  // [4096] FP16 or nullptr
+    half* __restrict__ out_f16,        // [M, 4096] FP16
+    int M,
+    bool core_is_chunked = false,
+    const half* core_intra_f16 = nullptr
+) {
+    const int m = blockIdx.x;
+    const int vh0 = blockIdx.y * 4;
+    const int d = threadIdx.x; // 0..127
+    if (m >= M) return;
+    __shared__ float s_red[4];
+    __shared__ float s_y[128];
+
+    for (int hv = 0; hv < 4; ++hv) {
+        if (hv > 0) __syncthreads();
+        const int vh = vh0 + hv;
+        const size_t idx = (static_cast<size_t>(m) * 32 + vh) * 128 + d;
+        float x;
+        if (core_is_chunked) {
+            const int c_chunk = m >> 6;
+            const int t_chunk = m & 63;
+            const size_t src = ((static_cast<size_t>(c_chunk) * 32 + vh) * GDN_WY_CHUNK + static_cast<size_t>(t_chunk)) * 128 + d;
+            x = core ? core[src] : 0.0f;
+            if (core_intra_f16 != nullptr) x += __half2float(core_intra_f16[src]);
+        } else {
+            x = core[idx];
+        }
+        float sq = x * x;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+        if ((d & 31) == 0) s_red[d >> 5] = sq;
+        __syncthreads();
+        if (d == 0) {
+            s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / 128.0f + ModelConfig::RMS_NORM_EPS);
+        }
+        __syncthreads();
+
+        const float zv = z[idx];
+        const float sig_z = 1.0f / (1.0f + expf(-zv));
+        const float y = x * s_red[0] * norm_w[d] * sig_z;
+
+        if (out_suh == nullptr) {
+            out_f16[idx] = __float2half(y);
+            continue;
+        }
+        const half yh = __float2half(y);
+        s_y[d] = __half2float(__hmul(yh, out_suh[vh * 128 + d]));
+        __syncthreads();
+        if (d < 32) {
+            const int col4 = d << 2;
+            const float4 f = *reinterpret_cast<const float4*>(&s_y[col4]);
+            float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+            wht128_warp_f32(v0, v1, v2, v3, d);
+            uint2 ov;
+            half2 h0 = __floats2half2_rn(v0, v1);
+            half2 h1 = __floats2half2_rn(v2, v3);
+            ov.x = *reinterpret_cast<const uint32_t*>(&h0);
+            ov.y = *reinterpret_cast<const uint32_t*>(&h1);
+            *reinterpret_cast<uint2*>(out_f16 + (static_cast<size_t>(m) * 32 + vh) * 128 + col4) = ov;
+        }
     }
 }
 
@@ -2389,9 +2480,19 @@ static void launch_gdn_forward_impl(
         launch_exl3_linear_prerotated(normed_f16, lin_scratch, gdn.out_proj, out_f32, nullptr, M, stream);
     } else {
         const bool fused_wht = flags.prefill_fused_wht;
-        gdn_sigmoid_gated_rmsnorm_wht_kernel<<<grid_norm, 128, 0, stream>>>(
-            core_for_norm, z_f32, gdn.norm, fused_wht ? gdn.out_proj.suh : nullptr, normed_f16, M,
-            core_is_chunked, wy_o_intra_f16);
+        static const bool warp_norm = []() {
+            if (const char* s = std::getenv("NEFON_HIP_GDN_NORM_WARP")) return std::atoi(s) != 0;
+            return true;
+        }();
+        if (warp_norm) {
+            gdn_sigmoid_gated_rmsnorm_wht_prefill_kernel<<<dim3(M, ModelConfig::GDN_NUM_V_HEADS / 4), 128, 0, stream>>>(
+                core_for_norm, z_f32, gdn.norm, fused_wht ? gdn.out_proj.suh : nullptr, normed_f16, M,
+                core_is_chunked, wy_o_intra_f16);
+        } else {
+            gdn_sigmoid_gated_rmsnorm_wht_kernel<<<grid_norm, 128, 0, stream>>>(
+                core_for_norm, z_f32, gdn.norm, fused_wht ? gdn.out_proj.suh : nullptr, normed_f16, M,
+                core_is_chunked, wy_o_intra_f16);
+        }
         if (fused_wht) {
             launch_exl3_linear_prerotated(normed_f16, lin_scratch, gdn.out_proj, out_f32, nullptr, M, stream);
         } else {
@@ -2682,6 +2783,62 @@ void launch_compact_recurrent_branch_b(
         state.gdn_replay_k, state.gdn_replay_v, state.gdn_replay_g, state.gdn_replay_beta,
         state.gdn_replay_qkv_raw, state.ple_replay_normed, branch_b_idx, dst_base, count);
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+int run_gdn_norm_warp_parity_test(cudaStream_t stream) {
+    constexpr int M = 130; // exercises num_chunks=3 with partial tail
+    constexpr int VH = ModelConfig::GDN_NUM_V_HEADS;
+    constexpr int D = ModelConfig::GDN_V_HEAD_DIM;
+    constexpr int C = GDN_WY_CHUNK;
+    const int num_chunks = (M + C - 1) / C;
+    const size_t mat = static_cast<size_t>(num_chunks) * VH * C * D;
+    const size_t lin = static_cast<size_t>(M) * VH * D;
+    std::vector<float> h_core(mat), h_z(lin), h_nw(D);
+    std::vector<half> h_intra(mat), h_suh(VH * D);
+    for (size_t i = 0; i < h_core.size(); ++i) h_core[i] = float((int(i * 37 + 11) % 97) - 48) * 0.01f;
+    for (size_t i = 0; i < h_intra.size(); ++i) h_intra[i] = __float2half(float((int(i * 17 + 3) % 53) - 26) * 0.005f);
+    for (size_t i = 0; i < h_z.size(); ++i) h_z[i] = float((int(i * 29 + 7) % 89) - 44) * 0.02f;
+    for (size_t i = 0; i < h_nw.size(); ++i) h_nw[i] = 0.8f + 0.1f * float(i & 3);
+    for (size_t i = 0; i < h_suh.size(); ++i) h_suh[i] = __float2half(0.9f + 0.05f * float(i & 7));
+
+    float *d_core=nullptr, *d_z=nullptr, *d_nw=nullptr;
+    half *d_intra=nullptr, *d_suh=nullptr, *d_out_old=nullptr, *d_out_new=nullptr;
+    HF_CUDA_CHECK(cudaMalloc(&d_core, h_core.size() * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_z, h_z.size() * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_nw, h_nw.size() * sizeof(float)));
+    HF_CUDA_CHECK(cudaMalloc(&d_intra, h_intra.size() * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_suh, h_suh.size() * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_out_old, lin * sizeof(half)));
+    HF_CUDA_CHECK(cudaMalloc(&d_out_new, lin * sizeof(half)));
+    HF_CUDA_CHECK(cudaMemcpy(d_core, h_core.data(), h_core.size()*sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_z, h_z.data(), h_z.size()*sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_nw, h_nw.data(), h_nw.size()*sizeof(float), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_intra, h_intra.data(), h_intra.size()*sizeof(half), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMemcpy(d_suh, h_suh.data(), h_suh.size()*sizeof(half), cudaMemcpyHostToDevice));
+
+    gdn_sigmoid_gated_rmsnorm_wht_kernel<<<dim3(M, VH), 128, 0, stream>>>(
+        d_core, d_z, d_nw, d_suh, d_out_old, M, true, d_intra);
+    gdn_sigmoid_gated_rmsnorm_wht_prefill_kernel<<<dim3(M, VH / 4), 128, 0, stream>>>(
+        d_core, d_z, d_nw, d_suh, d_out_new, M, true, d_intra);
+    HF_CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<half> ho(lin), hn(lin);
+    HF_CUDA_CHECK(cudaMemcpy(ho.data(), d_out_old, lin*sizeof(half), cudaMemcpyDeviceToHost));
+    HF_CUDA_CHECK(cudaMemcpy(hn.data(), d_out_new, lin*sizeof(half), cudaMemcpyDeviceToHost));
+    float max_abs = 0.0f; float max_rel = 0.0f; int bad = 0;
+    for (size_t i = 0; i < lin; ++i) {
+        const float a = __half2float(ho[i]), b = __half2float(hn[i]);
+        if (!std::isfinite(a) || !std::isfinite(b)) { ++bad; continue; }
+        const float diff = std::fabs(a - b);
+        max_abs = std::max(max_abs, diff);
+        if (std::fabs(a) > 0.05f) max_rel = std::max(max_rel, diff / std::fabs(a));
+    }
+    const bool ok = bad == 0 && max_abs <= 5e-3f && max_rel <= 5e-3f;
+    std::printf("[%s] GDN-NORM-WARP parity max_abs=%.6g max_rel=%.6g bad=%d\n",
+                ok ? "PASS" : "FAIL", max_abs, max_rel, bad);
+    cudaFree(d_core); cudaFree(d_z); cudaFree(d_nw); cudaFree(d_intra); cudaFree(d_suh);
+    cudaFree(d_out_old); cudaFree(d_out_new);
+    return ok ? 0 : 1;
 }
 
 } // namespace hf

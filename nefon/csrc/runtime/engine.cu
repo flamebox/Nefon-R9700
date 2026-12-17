@@ -1230,6 +1230,13 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
                    cfg_.mmap_ngram, cfg_.prefix_ring_file);
     if (cfg_.alloc_prefix_ring && host_dma_.prefix_ring_ptr() != nullptr) {
         prefix_ring_.init(host_dma_.prefix_ring_ptr(), host_dma_.prefix_ring_bytes(), cfg_.prefix_kv_pct, kv_mode);
+        if (prefix_ring_.enabled()) {
+            const size_t stage_bytes = prefix_ring_.capture_stage_bytes_needed();
+            if (stage_bytes > 0) {
+                void* stage = arena_.alloc(stage_bytes, "prefix_capture_stage", 256);
+                prefix_ring_.set_capture_stage(stage, stage_bytes);
+            }
+        }
         if (!cfg_.prefix_spill_dir.empty()) {
             const uint32_t kv_layout_tag =
                 ((kv_mode == kvarn::KVarNMode::K4V2) ? 1u
@@ -3377,12 +3384,31 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     // starts (same size as the PHOTON prefill's probe).
     constexpr int kProbeWindow = 256;
 
-    // Exact 1x prefill of [from, to) in 2,048-token chunks, capturing ring boundaries along the way.
+    // Exact 1x prefill of [from, to) in up to 4,096-token chunks, capturing ring boundaries along the way.
+    // On cold full-prompt prefills we merge pairs of 2,048-token ring blocks into one 4,096-token
+    // forward chunk (2x MoE expert reuse) while still emitting KV-only ring links for the skipped
+    // 2,048-token hash boundary and a full state snapshot at the chunk end.
     auto exact_range = [&](int from, int to, bool logits, bool pin_boundaries = false) {
         int pos = from;
+        int captured_boundary = (from / PrefixRingCache::BLOCK_TOKENS) * PrefixRingCache::BLOCK_TOKENS;
+        const bool merge4k =
+            ring_capture && logits && cfg_.max_prefill_chunk >= 4096 && (to == M) &&
+            !leaf_has_compressed_middle && !lazy_active_ &&
+            !guest_ && !has_visuals && !cfg_.photon_mode_b && !tier2_kv_.enabled;
         while (pos < to) {
             const int next_boundary = ((pos / PrefixRingCache::BLOCK_TOKENS) + 1) * PrefixRingCache::BLOCK_TOKENS;
-            const int end_pos = std::min(to, (ring_capture && next_boundary < M) ? next_boundary : to);
+            int end_pos;
+            if (merge4k) {
+                const int last_b = ((M - 1) / PrefixRingCache::BLOCK_TOKENS) * PrefixRingCache::BLOCK_TOKENS;
+                const int next4096 = ((pos / 4096) + 1) * 4096;
+                int split_pos;
+                if (next4096 <= last_b && next4096 > pos) split_pos = next4096;
+                else if (pos < last_b) split_pos = last_b;
+                else split_pos = to;
+                end_pos = std::min(to, split_pos);
+            } else {
+                end_pos = std::min(to, (ring_capture && next_boundary < M) ? next_boundary : to);
+            }
             const bool computes_logits = logits && end_pos == M;
             if (computes_logits && lazy_active_ && (end_pos - pos) > 4) {
                 // PHOTON-DSA / v4: Multi-turn incremental exact-segment upgrade BEFORE running the new turn's tokens!
@@ -3503,30 +3529,46 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                     lazy_decode_steps_ = 0;
                 }
             } else {
-                bool split_tail = false;
+                forward_tokens(tokens + pos, end_pos - pos, computes_logits, nullptr);
+                // Capture the sub-block tail snapshot at the true prompt end (no extra tiny
+                // 40-layer forward on the remainder; next-turn restores hit the full prompt).
                 if (computes_logits && end_pos == M && ring_capture && prompt_subtail_on &&
                     !guest_ && !has_visuals && !cfg_.photon_mode_b && !tier2_kv_.enabled &&
                     !lazy_active_ && kv_.kvarn_mode != kvarn::KVarNMode::OFF &&
                     prefix_ring_.enabled() && prefix_ring_.tail_slots() > 0 && save_imprints) {
                     const int aligned = (M / PrefixRingCache::BLOCK_TOKENS) * PrefixRingCache::BLOCK_TOKENS;
                     const int rem = M - aligned;
-                    if (aligned >= PrefixRingCache::BLOCK_TOKENS && rem > 320 && rem < PrefixRingCache::BLOCK_TOKENS) {
-                        const int sub_end = aligned + ((rem - 1) / 256) * 256;
-                        if (restored < sub_end && pos >= aligned && pos < sub_end && sub_end < M) {
-                            // Run up to sub_end, snapshot [aligned, sub_end) + state, then finish with logits at M.
-                            forward_tokens(tokens + pos, sub_end - pos, /*compute_logits=*/false, nullptr);
-                            prefix_ring_.capture_tail(cur_hash, aligned, sub_end, tokens + aligned,
-                                                      state_, kv_, d_work_scratch_, stream_compute_);
-                            forward_tokens(tokens + sub_end, M - sub_end, /*compute_logits=*/true, nullptr);
-                            split_tail = true;
-                        }
+                    if (aligned >= PrefixRingCache::BLOCK_TOKENS && rem > 320 && rem < PrefixRingCache::BLOCK_TOKENS &&
+                        restored < M) {
+                        prefix_ring_.capture_tail(cur_hash, aligned, M, tokens + aligned,
+                                                  state_, kv_, d_work_scratch_, stream_compute_);
                     }
                 }
-                if (!split_tail) {
-                    forward_tokens(tokens + pos, end_pos - pos, computes_logits, nullptr);
-                }
             }
-            if (ring_capture && end_pos == next_boundary && end_pos < M) {
+            if (ring_capture && merge4k && end_pos < M && (end_pos % PrefixRingCache::BLOCK_TOKENS) == 0) {
+                // Emit KV-only links for skipped 2,048-token boundaries, then one full state
+                // snapshot at this chunk end (staged async to the HugePage ring).
+                while (captured_boundary + PrefixRingCache::BLOCK_TOKENS < end_pos) {
+                    const int b = captured_boundary + PrefixRingCache::BLOCK_TOKENS;
+                    Hash128 ph = cur_hash;
+                    Hash128 bh = blake3_128_chain(ph, tokens + (b - PrefixRingCache::BLOCK_TOKENS),
+                                                  PrefixRingCache::BLOCK_TOKENS);
+                    const bool pin_b = pin_boundaries || (b <= pinned_prefix);
+                    prefix_ring_.capture_kv_only_boundary(
+                        ph, bh, b, kv_, d_work_scratch_, stream_compute_, pin_b);
+                    cur_hash = bh;
+                    captured_boundary = b;
+                }
+                Hash128 parent_h = cur_hash;
+                cur_hash = blake3_128_chain(parent_h, tokens + (end_pos - PrefixRingCache::BLOCK_TOKENS),
+                                            PrefixRingCache::BLOCK_TOKENS);
+                const bool should_pin = pin_boundaries || (end_pos <= pinned_prefix);
+                const bool supersede_parent = !should_pin && (end_pos > pinned_prefix);
+                prefix_ring_.capture_boundary(
+                    parent_h, cur_hash, end_pos, state_, kv_, d_work_scratch_, stream_compute_,
+                    leaf.comp_start, leaf.comp_end, should_pin, supersede_parent);
+                captured_boundary = end_pos;
+            } else if (ring_capture && end_pos == next_boundary && end_pos < M) {
                 Hash128 parent_h = cur_hash;
                 cur_hash = blake3_128_chain(parent_h, tokens + (end_pos - PrefixRingCache::BLOCK_TOKENS),
                                             PrefixRingCache::BLOCK_TOKENS);

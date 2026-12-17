@@ -65,6 +65,13 @@ public:
     // logical seq_len reset/truncation; `0` drops all tracking.
     void invalidate_vram_tracking(int keep_tokens = 0);
 
+    // Optional persistent GPU staging buffer for asynchronous boundary/tail snapshot D2H.
+    // When set (engine arena slice), capture_boundary/capture_kv_only_boundary/capture_tail
+    // stage state+KV on GPU and issue D2H on a dedicated stream without stalling the compute
+    // stream; restores wait on the capture-done event before reading host ring buffers.
+    void set_capture_stage(void* gpu_stage, size_t bytes);
+    size_t capture_stage_bytes_needed() const;
+
     // Test hook: force the restore DMA path (0 = batched single-stream, 1 = dual-stream async).
     // Pass -1 to fall back to the NEFON_PREFIX_ASYNC_DMA environment default.
     void set_async_dma_mode_for_test(int mode) { async_dma_override_ = mode; }
@@ -315,6 +322,16 @@ private:
     mutable cudaEvent_t ev_dma_done_[2] = {nullptr, nullptr};
     mutable cudaEvent_t ev_gpu_done_[2] = {nullptr, nullptr};
     mutable cudaEvent_t ev_all_dma_ = nullptr;
+
+    mutable uint8_t* capture_stage_ = nullptr;
+    mutable size_t capture_stage_bytes_ = 0;
+    mutable cudaStream_t capture_stream_ = nullptr;
+    mutable cudaEvent_t ev_capture_ready_ = nullptr;
+    mutable cudaEvent_t ev_capture_done_ = nullptr;
+    mutable bool ev_capture_done_recorded_ = false;
+    void ensure_capture_async_() const;
+    void wait_capture_done_(cudaStream_t stream) const;
+    void ensure_capture_host_ready_() const;
 
     mutable std::atomic<uint64_t> last_restore_us_{0};
     mutable std::atomic<uint64_t> total_restore_us_{0};

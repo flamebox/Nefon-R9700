@@ -234,6 +234,12 @@ void launch_moe_decode_verify(
 );
 
 // General MoE forward (handles any M >= 1; chunks M > 8 into verified micro-batches until M2 Regime B)
+// GPU parity harness for the HIP grouped-MoE prefill kernels (NG=2 and fused up+SwiGLU).
+// Returns 0 on pass; prints a summary. No-op returning 0 on non-HIP-WMMA builds.
+int run_moe_prefill_ng_parity_test(cudaStream_t stream);
+int run_gdn_norm_warp_parity_test(cudaStream_t stream);
+int run_hc_up_fused_parity_test(cudaStream_t stream);
+
 void launch_moe_forward(
     const half* x,
     const MoEWeights& moe,

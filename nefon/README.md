@@ -1,16 +1,16 @@
 # Nefon (`nefon-serve`)
 
-Standalone C++20 inference server for **Qwen4-35B-A3B EXL3 4.0bpw** on a single 24 GB+ NVIDIA GPU (CUDA) or an AMD GPU / APU with enough memory (HIP). Zero Python at runtime.
+Standalone C++20 inference server for **Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw** on a single 24 GB+ NVIDIA GPU (CUDA) or an AMD GPU / APU with enough memory (HIP). Zero Python at runtime.
 
 Exposes both **OpenAI-compatible** (`/v1/chat/completions`) and native **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE APIs directly from a single binary.
 
 ## Where to Get the Models
 
-1. **Base Model Weights (Required, ~30 GB)** — Qwen4-35B-A3B EXL3 4.0bpw (`mul1` codebook):
-   - Hugging Face: [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw)
+1. **Base Model Weights (Required, ~30 GB)** — Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw (EXL3 `mul1` codebook):
+   - Hugging Face: [hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw](https://huggingface.co/hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw)
    ```bash
-   hf download catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw \
-     --local-dir ./models/qwen4-35b-a3b-exl3
+   hf download hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw \
+     --local-dir ./models/swift-qwen4-heretic-exl3
    ```
 
 2. **Optional Sidecar Adapters (~230 MiB total)** — Pre-distilled for Qwen4-35B-A3B:
@@ -73,7 +73,7 @@ python3 tests/test_photon_prefix_e2e.py --url http://127.0.0.1:8902   # against 
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
-  --model ./models/qwen4-35b-a3b-exl3 \
+  --model ./models/swift-qwen4-heretic-exl3 \
   --host 0.0.0.0 \
   --port 8902
 ```
@@ -82,7 +82,7 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
-  --model ./models/qwen4-35b-a3b-exl3 \
+  --model ./models/swift-qwen4-heretic-exl3 \
   --dfly2 ./models/nefon-adapters/dfly2_qwen4_130m.hfd \
   --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
   --tier2-kv \
@@ -96,7 +96,7 @@ Pass `--vram-arena-mib 30720` to allocate the larger static VRAM arena (use `--n
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
-  --model ./models/qwen4-35b-a3b-exl3 \
+  --model ./models/swift-qwen4-heretic-exl3 \
   --vram-arena-mib 30720 \
   --no-prefix-ring \
   --host 0.0.0.0 \
@@ -172,7 +172,7 @@ A request can also ask for a thinking budget with `thinking_budget` (OpenAI rout
 
 > **24 GB GPU note (RTX 3090):** Profiles enabling `--exl3-cublas 3` + `--prefill-chunk 2048` (`lossless`, `photon-dsa`, `photon-dsa-fast`) require slightly more cuBLAS workspace outside the static arena. Pass `--vram-arena-mib 23200` on 24 GB cards (leaving ~400K Mode-A KV tokens with clean headroom).
 
-### Level Comparison (Measured on RTX 3090, Qwen4-35B-A3B EXL3 4bpw, Exact = 100%)
+### Level Comparison (Measured on RTX 3090, Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw, Exact = 100%)
 
 | Level | Profile | `--photon` | 18-Task RealMark Overlap (vs Exact) | `id_ok` | Cold Prefill (57.6K) | 16.4K Tool-Call Schema (`KL`) | 18K Dense Code Audit (`KL`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -187,7 +187,7 @@ A request can also ask for a thinking budget with `thinking_budget` (OpenAI rout
   - Best for strict code audits, legal/financial verbatim extraction, golden regression evaluation, or workloads that rarely exceed ~32K tokens.
   ```bash
   CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
-    --model ./models/qwen4-35b-a3b-exl3 \
+    --model ./models/swift-qwen4-heretic-exl3 \
     --vram-arena-mib 23200 \
     --prefill-profile lossless \
     --session-resume --prefix-ring-gib 16 \
@@ -198,7 +198,7 @@ A request can also ask for a thinking budget with `thinking_budget` (OpenAI rout
   - Best for Hermes Agent, Claude Code, multi-turn tool calling, repository editing, and long sessions (`32K–400K` tokens). Recovers `98.8%` of Exact fidelity, passes 100% of tool-call schema & 134K agent E2E gates, cuts dense/tool KL by `2.7×–16.3×` vs PHOTON v3, and keeps cold prefill nearly `2×` faster than Exact.
   ```bash
   CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
-    --model ./models/qwen4-35b-a3b-exl3 \
+    --model ./models/swift-qwen4-heretic-exl3 \
     --vram-arena-mib 23200 \
     --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
     --photon-threshold 16384 --photon-front-exact 8192 --photon-lazy-bursts 0 \
@@ -227,8 +227,8 @@ Confirm active settings at runtime via `GET /health`: it reports `photon_dsa_ena
 | Machine | Build | Model that fits | Best Recorded Speeds |
 | :--- | :--- | :--- | :--- |
 | AMD 24 GB (RX 7900 XTX, `gfx1100`, 96 CUs) | HIP | Qwen4-35B-A3B, Inkling-2-Mini EXL3, or Qwen3.8-Flash-Next 176B GGUF (`qwen4exp`) + PHOTON + KVarN + DFlash-2/MTP/D-Spark + `--lora` + `--max-batch 1..8` | Qwen4: **19,845 tok/s** PHOTON (142K), **6,895.5 tok/s** lossless (255K), **265.8 tok/s** MTP/LoRA decode, **555 tok/s** B=8 GPU; 176B GGUF: **10,300 tok/s** PHOTON, **75–123 tok/s** decode; Inkling-2: **12,390 tok/s** PHOTON, **191.5 tok/s** tree decode |
-| NVIDIA 24 GB (RTX 3090 Ti, `sm_86`, 350 W) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON-DSA + DFly2, ~400K tokens of KV | prefill up to **14,419 tok/s** (174K PHOTON-DSA), decode **252–291 tok/s** code / **174–191 tok/s** prose ([report](../reports/rtx3090ti-tr-pro-5975wx/README.md)) |
-| NVIDIA 24 GB (RTX 3090, `sm_86`) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON + DFly2, ~455K tokens of KV | prefill up to **11,750 tok/s** (205K PHOTON-DSA), decode up to **256.3 tok/s** (mean 190.8 tok/s with DFly2) |
+| NVIDIA 24 GB (RTX 3090 Ti, `sm_86`, 350 W) | CUDA | Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw + PHOTON-DSA + DFly2, ~400K tokens of KV | prefill up to **14,419 tok/s** (174K PHOTON-DSA), decode **252–291 tok/s** code / **174–191 tok/s** prose ([report](../reports/rtx3090ti-tr-pro-5975wx/README.md)) |
+| NVIDIA 24 GB (RTX 3090, `sm_86`) | CUDA | Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw + PHOTON + DFly2, ~455K tokens of KV | prefill up to **11,750 tok/s** (205K PHOTON-DSA), decode up to **256.3 tok/s** (mean 190.8 tok/s with DFly2) |
 | NVIDIA 32 GB (RTX 5090, `sm_120`) | CUDA, `--vram-arena-mib 30720` | same, larger KV | community report welcome |
 | AMD APU, shared memory (Radeon 890M `gfx1150`, UMA) | HIP, `--vram-arena-mib 20480` | Qwen4-35B-A3B or Inkling-2-Mini (up to 1M QSA tokens with KVarN K4V4) | Qwen4: up to **1,553.6 tok/s** prefill, **30.1 tok/s** decode (DFlash-2); Inkling-2: up to **1,254.8 tok/s** prefill, **31.48 tok/s** short / **20.8–22.9 tok/s** flat up to 50K |
 
@@ -313,7 +313,7 @@ This engine builds on and references the work of the following projects, papers,
   - [nlohmann/json](https://github.com/nlohmann/json) v3.11.3 by Niels Lohmann (MIT License, vendored in `third_party/json.hpp`)
   - [BLAKE3](https://github.com/BLAKE3-team/BLAKE3) specification (prefix cache hashing)
   - [PCRE2](https://github.com/PCRE2Project/pcre2) (`libpcre2-8`, linked dynamically for UTF-8 pre-tokenization)
-- **Model Weights** — Abliterated EXL3 4.0bpw target build published at [catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw](https://huggingface.co/catonooka/Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw).
+- **Model Weights** — Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw target build published at [hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw](https://huggingface.co/hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw).
 
 ## License
 

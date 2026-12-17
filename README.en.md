@@ -2,7 +2,7 @@
 
 This is an optimization fork of [catonooka/nefon](https://github.com/catonooka/nefon) focused on one thing: faster **prefill on the AMD Radeon AI PRO R9700 (gfx1201 / RDNA4, 32 GB)**.
 
-Upstream Nefon is a standalone C++20 inference engine (`nefon-serve`) that runs on NVIDIA CUDA and AMD ROCm/HIP. It serves Qwen4-35B-A3B EXL3, Qwen3.8-Flash-Next 176B GGUF, Inkling-2-Mini, and other models through OpenAI-compatible and Anthropic-compatible HTTP APIs.
+Upstream Nefon is a standalone C++20 inference engine (`nefon-serve`) that runs on NVIDIA CUDA and AMD ROCm/HIP. It serves Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw, Qwen3.8-Flash-Next 176B GGUF, Inkling-2-Mini, and other models through OpenAI-compatible and Anthropic-compatible HTTP APIs.
 
 This is not the official upstream repo. It is a separate fork kept close to upstream: model formats, server APIs, and decode paths are unchanged. The work here is mostly in prefill kernels, PrefixRing snapshots, and the GDN / QSA / MoE / HyperConnections prefill paths.
 
@@ -17,7 +17,7 @@ This is not the official upstream repo. It is a separate fork kept close to upst
 - OS: Linux 6.14
 - Software: ROCm 10.1 (`/opt/rocm` points to `core-10.1`), HIP 7.16.26385, AMD clang 24.0.0git
 - CPU / RAM: AMD Ryzen 7 5700X, 62 GB RAM
-- Model: Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw (~30 GB)
+- Model: Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw (~30 GB)
 - Launch flags:
 
 ```bash
@@ -145,7 +145,7 @@ With 1M context configured, the QSA KV pool holds `1,131,008` tokens (>= 1,048,5
 - `nefon/csrc/exl3_sm86/fused_hc_rmsnorm_wht128.cu`: HyperConnections
 - `nefon/csrc/runtime/prefix_ring_cache.cu`, `engine.cu`: PrefixRing and prefill scheduling
 - `nefon/tests/`: CTest / GPU parity tests
-- `start-nefon.sh`: R9700 launcher script
+- `start-nefon.sh`: R9700 launcher script (local, not tracked in git)
 - `quality_gates.py`: live tool-call / verbatim-copy check
 - `bench_ctx.sh`: simple long-prompt benchmark helper
 

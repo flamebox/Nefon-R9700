@@ -6,3 +6,7 @@ nefon/build-*/
 *.hfp
 *.bin
 model/
+/start-nefon.sh
+/build/
+/build-*/
+.rocprofv3/

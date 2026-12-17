@@ -1,6 +1,6 @@
 # Community report: 1× RTX 3090 Ti, Threadripper PRO 5975WX
 
-Qwen4-35B-A3B Heretic EXL3 4.0bpw on **nefon 0.4.1** with PHOTON v3 + DFly2, single RTX 3090 Ti.
+Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw on **nefon 0.4.1** with PHOTON v3 + DFly2, single RTX 3090 Ti.
 Measured 14 Dec 2026, at two power limits (225 W and 350 W). Raw data in [`results/`](results/), scripts in this folder.
 
 ## Rig

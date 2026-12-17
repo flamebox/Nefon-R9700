@@ -12,7 +12,7 @@ def post(body):
 
 def tool_turn(idx, needle_ctx):
     body = {
-        "model": "qwen4-35b-a3b-heretic-exl3-4bpw",
+        "model": "swift-qwen4-35b-a3b-uncensored-heretic-exl3-4.08bpw",
         "messages": [
             {"role": "system", "content": "You are a helpful assistant that uses tools."},
             {"role": "user", "content": "Please use the lookup tool on the id 'ALPHA-42' and then tell me the result."},
@@ -63,7 +63,7 @@ def tool_turn(idx, needle_ctx):
 def copy_turn(idx, needle):
     filler = " ".join(f"filler-{random.randint(1000,9999)}" for _ in range(4000))
     body = {
-        "model": "qwen4-35b-a3b-heretic-exl3-4bpw",
+        "model": "swift-qwen4-35b-a3b-uncensored-heretic-exl3-4.08bpw",
         "messages": [{"role": "user",
                       "content": f"{filler}\n\nRemember this exact string: {needle}\n\n{filler}\n\nWhat is the exact string I asked you to remember? Answer with the string only."}],
         "max_tokens": 128,

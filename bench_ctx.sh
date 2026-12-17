@@ -19,7 +19,7 @@ for i in range(n):
     if i % 12 == 11:
         words.append(str(random.randint(1000, 999999)))
 text = " ".join(words)
-body = {"model": "qwen4-35b-a3b-heretic-exl3-4bpw",
+body = {"model": "swift-qwen4-35b-a3b-uncensored-heretic-exl3-4.08bpw",
         "messages": [{"role": "user", "content": text + "\n\nReply with exactly the number 7 and nothing else."}],
         "max_tokens": max_tok, "temperature": 0.0, "stream": False}
 with open(out_path, "w") as f:

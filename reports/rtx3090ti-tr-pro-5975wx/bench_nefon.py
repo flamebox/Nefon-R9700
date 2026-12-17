@@ -6,7 +6,7 @@ import json, os, sys, time, glob, random, urllib.request, subprocess
 URL = os.environ.get("NEFON_URL", "http://127.0.0.1:8902") + "/v1/chat/completions"
 LABEL = sys.argv[1]
 def ask(msgs, max_tokens, thinking=False):
-    body = json.dumps({"model": "qwen4-35b-a3b-heretic-exl3-4bpw", "max_tokens": max_tokens, "stream": True,
+    body = json.dumps({"model": "swift-qwen4-35b-a3b-uncensored-heretic-exl3-4.08bpw", "max_tokens": max_tokens, "stream": True,
         "stream_options": {"include_usage": True}, "chat_template_kwargs": {"enable_thinking": thinking},
         "messages": msgs}).encode()
     req = urllib.request.Request(URL, body, {"content-type": "application/json"})

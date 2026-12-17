@@ -2,7 +2,7 @@
 
 这是一个基于 [catonooka/nefon](https://github.com/catonooka/nefon) 的改进分支，目标很直接：把 **AMD Radeon AI PRO R9700 (gfx1201 / RDNA4, 32 GB)** 上的 prefill 速度做上去。
 
-上游项目 Nefon 是一个纯 C++20 的单文件推理引擎 `nefon-serve`，支持 NVIDIA CUDA 和 AMD ROCm/HIP，能跑 Qwen4-35B-A3B EXL3、Qwen3.8-Flash-Next 176B GGUF、Inkling-2-Mini 等模型，并提供 OpenAI / Anthropic 兼容 HTTP 接口。
+上游项目 Nefon 是一个纯 C++20 的单文件推理引擎 `nefon-serve`，支持 NVIDIA CUDA 和 AMD ROCm/HIP，能跑 Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw、Qwen3.8-Flash-Next 176B GGUF、Inkling-2-Mini 等模型，并提供 OpenAI / Anthropic 兼容 HTTP 接口。
 
 本仓库不是官方上游，而是专门面向 R9700 的 prefill 优化分支。模型格式、服务接口、decode 路径保持上游原样，主要改动都集中在 prefill 相关 kernel、PrefixRing 快照和 GDN / QSA / MoE / HyperConnections 上。
 
@@ -17,7 +17,7 @@
 - 系统：Linux 6.14
 - 软件：ROCm 10.1（`/opt/rocm` 指向 `core-10.1`），HIP 7.16.26385，AMD clang 24.0.0git
 - CPU / 内存：AMD Ryzen 7 5700X，62 GB 内存
-- 模型：Qwen4-35B-A3B-Heretic-Abliterated-EXL3-4.0bpw（约 30 GB）
+- 模型：Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw（约 30 GB）
 - 启动参数：
 
 ```bash
@@ -147,7 +147,7 @@ python3 quality_gates.py
 - `nefon/csrc/exl3_sm86/fused_hc_rmsnorm_wht128.cu`：HyperConnections
 - `nefon/csrc/runtime/prefix_ring_cache.cu`、`engine.cu`：PrefixRing 和 prefill 调度
 - `nefon/tests/`：CTest / GPU parity 测试
-- `start-nefon.sh`：R9700 一键启动脚本
+- `start-nefon.sh`：R9700 一键启动脚本（本地脚本，不提交到 git）
 - `quality_gates.py`：实时 tool call / verbatim copy 检查
 - `bench_ctx.sh`：发长 prompt 并看服务端日志的简单脚本
 

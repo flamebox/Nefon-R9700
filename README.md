@@ -107,6 +107,13 @@ decode 路径没有改。短/中/4.8K 三个 greedy prompt 优化前后输出逐
 - tail snapshot 直接在 prompt 末尾捕获，不再为了尾部快照额外跑一次很小的 forward；真实多轮对话下一轮可以恢复完整 7702 token。
 - 修了 `ROADMAP.md` 里一些旧笔记；删除了之前不属于代码问题的功率条目。
 
+### 多模态视觉塔 GPU 加速
+
+- 新增 `nefon/csrc/multimodal/vision_tower_gpu.cu`：把 Qwen4 vision tower 的 patch embed、27 层 transformer、双向 attention 和 merger 搬到 GPU（权重以 BF16 存放，GEMM 用 cuBLAS/hipBLAS FP32 计算，其余为自定义 CUDA/HIP kernel）。
+- 视觉塔现在在引擎 arena 冻结前预加载，GPU 权重 + scratch 约 1.3 GiB；图片/视频视觉编码不再占用 CPU OpenMP。
+- 保留 CPU fallback：设置 `NEFON_VISION_GPU=0`（或 GPU 初始化失败）时自动使用原 CPU 实现。
+- 本机 R9700 实测 448×448 单图 `embed()` 从 CPU 约 3.7 s 降到 GPU 约 105 ms；参考 golden 与 CPU 输出最大误差约 2e-6。
+
 ## 编译
 
 需要 ROCm（HIP）、CMake >= 3.24、C++20 编译器、`libpcre2-dev`、`pkg-config`。

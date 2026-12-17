@@ -180,6 +180,27 @@ int main() {
             check(sized && max_err < 2e-5,
                   "reference golden (" + std::to_string(g.frames) + " frame(s)): max |err| = " + std::to_string(max_err));
         }
+
+        // Direct CPU-vs-GPU parity on the same 3-frame clip when the GPU path is active.
+        if (tower.gpu_active()) {
+            const char* prev = std::getenv("NEFON_VISION_GPU");
+            const std::string saved = prev ? prev : "";
+            setenv("NEFON_VISION_GPU", "0", 1);
+            hf::VisionTower cpu_tower;
+            cpu_tower.load_from_model_dir(dir);
+            if (prev) setenv("NEFON_VISION_GPU", saved.c_str(), 1); else unsetenv("NEFON_VISION_GPU");
+            const auto pp3 = hf::preprocess_clip(make_golden_clip(3), pcfg);
+            const auto eg = tower.embed(pp3);
+            const auto ec = cpu_tower.embed(pp3);
+            double max_diff = 0.0;
+            const bool same_size = eg.size() == ec.size();
+            if (same_size) {
+                for (size_t i = 0; i < eg.size(); ++i)
+                    max_diff = std::max(max_diff, std::fabs(static_cast<double>(eg[i]) - ec[i]));
+            }
+            check(same_size && max_diff < 2e-5,
+                  "GPU vs CPU parity (3 frames): max |diff| = " + std::to_string(max_diff));
+        }
     }
 
     std::printf("\n%s (%d failure%s)\n",

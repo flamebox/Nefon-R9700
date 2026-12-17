@@ -107,6 +107,13 @@ The decode path is untouched. Three greedy prompts (short, medium, 4.8K) produce
 - Tail snapshot is captured at the real prompt end without an extra tiny forward pass. A real multi-turn chat test restores all 7702 tokens on the next turn (47 ms).
 - Cleaned up old notes in `ROADMAP.md`.
 
+### GPU vision tower
+
+- Added `nefon/csrc/multimodal/vision_tower_gpu.cu`: runs the Qwen4 vision tower patch embed, 27 transformer blocks, bidirectional attention and merger on GPU (BF16-pinned weights, cuBLAS/hipBLAS FP32 GEMMs, custom CUDA/HIP kernels for the rest).
+- The vision tower is preloaded before the engine arena is frozen; GPU weights + scratch use about 1.3 GiB. Image/video visual encoding no longer uses CPU OpenMP.
+- CPU fallback is preserved: set `NEFON_VISION_GPU=0` (or if GPU init fails) to use the original CPU path.
+- On this R9700, a 448×448 still's `embed()` drops from ~3.7 s on CPU to ~105 ms on GPU; reference golden vs CPU max error is ~2e-6.
+
 ## Build
 
 Requires ROCm (HIP), CMake >= 3.24, a C++20 compiler, `libpcre2-dev`, and `pkg-config`.

@@ -82,6 +82,7 @@ set(NEFON_GPU_SOURCES
     csrc/qwen4exp/qwen4exp_moe.cu
     csrc/qwen4exp/qwen4exp_engine.cu
     csrc/qwen4exp/qwen4exp_draft.cu
+    csrc/multimodal/vision_tower_gpu.cu
 )
 
 set(NEFON_HOST_SOURCES

@@ -59,7 +59,8 @@ class OpenAiHttpServer {
 public:
     OpenAiHttpServer(HyperFoldEngine& engine,
                      const Qwen4Tokenizer& tokenizer,
-                     const ServerConfig& cfg);
+                     const ServerConfig& cfg,
+                     std::unique_ptr<VisionTower> preloaded_vision = nullptr);
     ~OpenAiHttpServer();
 
     // Blocking listen loop (handles SIGINT/SIGTERM cleanly).

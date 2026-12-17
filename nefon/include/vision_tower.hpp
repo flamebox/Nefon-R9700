@@ -8,6 +8,8 @@
 
 namespace hf {
 
+struct VisionTowerGpu;
+
 // CPU reference implementation of the Qwen4 vision tower (model.visual.*).
 // Architecture (verified against the EXL3 export's safetensors index):
 //   patch_embed : Conv3d 3 x temporal_patch(2) x 16 x 16 -> 1152 (+bias)
@@ -37,16 +39,17 @@ public:
         float rope_theta = 10000.0f; // vision rope_parameters.rope_theta (axial 2D RoPE)
     };
 
-    VisionTower() = default;
+    VisionTower();
+    ~VisionTower();
 
     // Load model.visual.* tensors from a safetensors model directory
     // (BF16 weights are converted to FP32 host copies). The architecture is read
     // from the directory's config.json (vision_config), so the compiled-in
     // defaults are only a fallback.
-    void load_from_model_dir(const std::string& model_dir);
+    void load_from_model_dir(const std::string& model_dir, int device_id = 0);
 
     // Load Qwen3-VL / Qwen3.8-Flash-Next mmproj GGUF (v.* + mm.* tensors, F32/BF16/F16).
-    void load_from_gguf(const std::string& gguf_path);
+    void load_from_gguf(const std::string& gguf_path, int device_id = 0);
 
     bool loaded() const { return loaded_; }
     const Config& config() const { return cfg_; }
@@ -54,6 +57,9 @@ public:
     // Embed preprocessed frames (preprocess_clip output, layout
     // [T, tp, H, W, 3]) into [T*(H/32)*(W/32), 2048] FP32 rows.
     std::vector<float> embed(const PreprocessedClip& pp) const;
+
+    // True when the GPU vision path is loaded and active (NEFON_VISION_GPU != 0).
+    bool gpu_active() const;
 
 private:
     struct BlockWeights {
@@ -75,6 +81,9 @@ private:
     std::vector<float> merger_norm_w_, merger_norm_b_;
     std::vector<float> merger_fc1_w_, merger_fc1_b_;
     std::vector<float> merger_fc2_w_, merger_fc2_b_;
+
+    VisionTowerGpu* gpu_ = nullptr;
+    void init_gpu(int device_id);
 };
 
 } // namespace hf

@@ -1,4 +1,5 @@
 #include "vision_tower.hpp"
+#include "vision_tower_gpu.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -21,6 +22,11 @@
 #include "safetensors_loader.hpp"
 
 namespace hf {
+
+VisionTower::VisionTower() = default;
+VisionTower::~VisionTower() {
+    if (gpu_) vision_gpu_destroy(gpu_);
+}
 
 namespace {
 
@@ -324,7 +330,7 @@ void interp_pos_embed(const std::vector<float>& pos, int pos_grid, int hidden,
 // ---------------------------------------------------------------------------
 // Weight loading
 // ---------------------------------------------------------------------------
-void VisionTower::load_from_model_dir(const std::string& model_dir) {
+void VisionTower::load_from_model_dir(const std::string& model_dir, int device_id) {
     // Architecture comes from the checkpoint, not from the compiled-in defaults.
     const std::filesystem::path cfg_path = std::filesystem::path(model_dir) / "config.json";
     if (std::filesystem::exists(cfg_path)) {
@@ -418,9 +424,10 @@ void VisionTower::load_from_model_dir(const std::string& model_dir) {
 
     loader.close();
     loaded_ = true;
+    init_gpu(device_id);
 }
 
-void VisionTower::load_from_gguf(const std::string& gguf_path) {
+void VisionTower::load_from_gguf(const std::string& gguf_path, int device_id) {
     GgufLoader gguf;
     gguf.open(gguf_path);
 
@@ -556,6 +563,7 @@ void VisionTower::load_from_gguf(const std::string& gguf_path) {
 
     gguf.close();
     loaded_ = true;
+    init_gpu(device_id);
 }
 
 // Bidirectional attention inside every temporal patch (frame pair): q, k, v are the
@@ -600,6 +608,61 @@ void attention_f32_team(const Team& tm, const float* qkv, const float* k_t, int 
     }
 }
 
+bool VisionTower::gpu_active() const { return gpu_ != nullptr; }
+
+void VisionTower::init_gpu(int device_id) {
+    if (gpu_) { vision_gpu_destroy(gpu_); gpu_ = nullptr; }
+    const char* env = std::getenv("NEFON_VISION_GPU");
+    if (env && *env && (std::string(env) == "0" || std::string(env) == "false" || std::string(env) == "cpu")) {
+        return;
+    }
+    const char* cpu_env = std::getenv("NEFON_VISION_CPU");
+    if (cpu_env && *cpu_env && std::string(cpu_env) != "0") return;
+    try {
+        const auto L = make_vision_gpu_layout(cfg_.depth, cfg_.hidden_size, cfg_.intermediate_size,
+                                              cfg_.out_hidden_size, cfg_.patch_size, cfg_.spatial_merge_size,
+                                              cfg_.in_channels, cfg_.temporal_patch_size, cfg_.pos_grid,
+                                              cfg_.num_heads, cfg_.rope_theta);
+        // Default budget covers the server's defaults (image <= 2304 patches, 16-frame 448px video <= 6272).
+        gpu_ = vision_gpu_create(L, device_id, 6400);
+        auto upload = [&](size_t off, const std::vector<float>& v) {
+            if (!v.empty()) vision_gpu_upload_f32(gpu_, off, v.data(), v.size());
+        };
+        upload(L.patch_w, patch_embed_w_);
+        upload(L.patch_b, patch_embed_b_);
+        upload(L.pos, pos_embed_);
+        for (int l = 0; l < cfg_.depth; ++l) {
+            const size_t b = L.blocks_start + static_cast<size_t>(l) * L.blk_stride;
+            const auto& blk = blocks_[l];
+            upload(b + L.blk_qkv_w, blk.qkv_w);
+            upload(b + L.blk_qkv_b, blk.qkv_b);
+            upload(b + L.blk_proj_w, blk.proj_w);
+            upload(b + L.blk_proj_b, blk.proj_b);
+            upload(b + L.blk_norm1_w, blk.norm1_w);
+            upload(b + L.blk_norm1_b, blk.norm1_b);
+            upload(b + L.blk_norm2_w, blk.norm2_w);
+            upload(b + L.blk_norm2_b, blk.norm2_b);
+            upload(b + L.blk_fc1_w, blk.fc1_w);
+            upload(b + L.blk_fc1_b, blk.fc1_b);
+            upload(b + L.blk_fc2_w, blk.fc2_w);
+            upload(b + L.blk_fc2_b, blk.fc2_b);
+        }
+        upload(L.merger_norm_w, merger_norm_w_);
+        upload(L.merger_norm_b, merger_norm_b_);
+        upload(L.merger_fc1_w, merger_fc1_w_);
+        upload(L.merger_fc1_b, merger_fc1_b_);
+        upload(L.merger_fc2_w, merger_fc2_w_);
+        upload(L.merger_fc2_b, merger_fc2_b_);
+        if (std::getenv("NEFON_VISION_DEBUG")) {
+            std::fprintf(stderr, "[Vision] GPU vision tower loaded on device %d (%zu MiB weights)\n",
+                         device_id, (L.total * sizeof(uint16_t)) >> 20);
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[Vision] GPU vision tower unavailable (%s); using CPU fallback\n", e.what());
+        if (gpu_) { vision_gpu_destroy(gpu_); gpu_ = nullptr; }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Forward: preprocessed frames -> merged visual embeddings
 // ---------------------------------------------------------------------------
@@ -615,6 +678,22 @@ std::vector<float> VisionTower::embed(const PreprocessedClip& pp) const {
         throw std::runtime_error("VisionTower::embed: weights not loaded");
     if (pp.pixels.empty())
         throw std::runtime_error("VisionTower::embed: empty preprocessed clip");
+
+    if (gpu_) {
+        const auto L = make_vision_gpu_layout(cfg_.depth, cfg_.hidden_size, cfg_.intermediate_size,
+                                              cfg_.out_hidden_size, cfg_.patch_size, cfg_.spatial_merge_size,
+                                              cfg_.in_channels, cfg_.temporal_patch_size, cfg_.pos_grid,
+                                              cfg_.num_heads, cfg_.rope_theta);
+        std::vector<float> gpu_out;
+        vision_gpu_embed(gpu_, L, pp.pixels.data(), pp.width, pp.height,
+                         pp.temporal_patches, gpu_out);
+        if (debug) {
+            std::fprintf(stderr, "[Vision] embed (GPU): %.0f ms\n",
+                         std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t_embed0).count());
+        }
+        return gpu_out;
+    }
 
     const int H = cfg_.hidden_size;
     const int P = cfg_.patch_size;

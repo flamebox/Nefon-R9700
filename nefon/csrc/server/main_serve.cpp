@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <unistd.h>
 
@@ -108,28 +109,6 @@ int main(int argc, char** argv) {
             if (opt.ecfg.photon_front_exact > 0 && opt.ecfg.photon_front_exact != 512) {
                 qopt.photon_head_tokens = opt.ecfg.photon_front_exact;
             }
-            engine.init(opt.model_dir, qopt);
-
-            std::string qwen38_session_file;
-            if (opt.ecfg.session_resume) {
-                if (!opt.ecfg.prefix_ring_file.empty()) {
-                    qwen38_session_file = opt.ecfg.prefix_ring_file;
-                } else {
-                    const char* xdg = std::getenv("XDG_CACHE_HOME");
-                    const char* home = std::getenv("HOME");
-                    if (xdg && xdg[0] != '\0') {
-                        qwen38_session_file = std::string(xdg) + "/nefon/qwen38_session.bin";
-                    } else if (home && home[0] != '\0') {
-                        qwen38_session_file = std::string(home) + "/.cache/nefon/qwen38_session.bin";
-                    } else {
-                        qwen38_session_file = "/tmp/nefon_qwen38_session.bin";
-                    }
-                }
-            }
-
-            Qwen4Tokenizer tok;
-            tok.load_from_gguf(engine.gguf());
-
             std::string mmproj_path = opt.mmproj_path;
             if (mmproj_path.empty() && opt.scfg.vision_enabled) {
                 std::error_code mec;
@@ -157,13 +136,46 @@ int main(int argc, char** argv) {
                     mmproj_path = find_mmproj(mdir.parent_path(), prefer_swift);
                 }
             }
+            std::unique_ptr<VisionTower> vision_tower;
+            if (opt.scfg.vision_enabled && !mmproj_path.empty()) {
+                vision_tower = std::make_unique<VisionTower>();
+                try {
+                    vision_tower->load_from_gguf(mmproj_path, opt.ecfg.device_id);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[nefon-serve] vision tower load failed (%s); "
+                                 "image/video requests will be rejected with HTTP 400\n", e.what());
+                }
+            }
+
+            engine.init(opt.model_dir, qopt);
+
+            std::string qwen38_session_file;
+            if (opt.ecfg.session_resume) {
+                if (!opt.ecfg.prefix_ring_file.empty()) {
+                    qwen38_session_file = opt.ecfg.prefix_ring_file;
+                } else {
+                    const char* xdg = std::getenv("XDG_CACHE_HOME");
+                    const char* home = std::getenv("HOME");
+                    if (xdg && xdg[0] != '\0') {
+                        qwen38_session_file = std::string(xdg) + "/nefon/qwen38_session.bin";
+                    } else if (home && home[0] != '\0') {
+                        qwen38_session_file = std::string(home) + "/.cache/nefon/qwen38_session.bin";
+                    } else {
+                        qwen38_session_file = "/tmp/nefon_qwen38_session.bin";
+                    }
+                }
+            }
+
+            Qwen4Tokenizer tok;
+            tok.load_from_gguf(engine.gguf());
 
             if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
                 opt.scfg.model_id = "qwen3.8-flash-next";
             }
             const int dk = opt.ecfg.dfly2_draft_k_explicit ? opt.ecfg.dfly2_draft_k : 5;
             qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk,
-                                                std::move(qwen38_session_file), std::move(mmproj_path));
+                                                std::move(qwen38_session_file), std::move(mmproj_path),
+                                                std::move(vision_tower));
             g_qwen4exp_server = &server;
             std::signal(SIGPIPE, SIG_IGN);
             std::signal(SIGINT, on_signal);
@@ -357,11 +369,23 @@ int main(int argc, char** argv) {
 
         // The MTP drafter KV window is sized against the context the server will serve.
         opt.ecfg.max_context_tokens = opt.scfg.max_context_override;
+        std::unique_ptr<VisionTower> vision_tower;
+        if (opt.scfg.vision_enabled && !opt.model_dir.empty()) {
+            vision_tower = std::make_unique<VisionTower>();
+            try {
+                vision_tower->load_from_model_dir(opt.model_dir, opt.ecfg.device_id);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr,
+                             "[nefon-serve] vision tower load failed (%s); "
+                             "image/video requests will be rejected with HTTP 400\n",
+                             e.what());
+            }
+        }
         HyperFoldEngine engine;
         engine.init(opt.model_dir, opt.ecfg);
 
         opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
-        OpenAiHttpServer server(engine, tok, opt.scfg);
+        OpenAiHttpServer server(engine, tok, opt.scfg, std::move(vision_tower));
         g_server = &server;
         std::signal(SIGPIPE, SIG_IGN);
         std::signal(SIGINT, on_signal);

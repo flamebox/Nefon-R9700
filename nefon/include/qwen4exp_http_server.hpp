@@ -59,7 +59,8 @@ public:
                        Qwen4ExpDraftModel* draft_model = nullptr,
                        int draft_k = 5,
                        std::string session_file = {},
-                       std::string mmproj_path = {});
+                       std::string mmproj_path = {},
+                       std::unique_ptr<VisionTower> preloaded_vision = nullptr);
     ~Qwen4ExpHttpServer();
 
     void run();

@@ -107,7 +107,8 @@ Qwen4ExpHttpServer::Qwen4ExpHttpServer(
     Qwen4ExpDraftModel* draft_model,
     int draft_k,
     std::string session_file,
-    std::string mmproj_path)
+    std::string mmproj_path,
+    std::unique_ptr<VisionTower> preloaded_vision)
     : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg),
       draft_(draft_model), draft_k_(std::clamp(draft_k, 1, Qwen4ExpEngine::MAX_SPEC_K)),
       session_file_(std::move(session_file))
@@ -116,17 +117,30 @@ Qwen4ExpHttpServer::Qwen4ExpHttpServer(
     if (!session_file_.empty()) {
         (void)engine_.load_prefix_ring_disk(session_file_);
     }
-    if (cfg_.vision_enabled && !mmproj_path.empty()) {
+    if (preloaded_vision) {
+        vision_ = std::move(preloaded_vision);
+        if (!vision_->loaded()) {
+            vision_.reset();
+        } else if (vision_->config().out_hidden_size != engine_.config().hidden_size) {
+            std::fprintf(stderr, "[Qwen4ExpServer] Vision tower load failed: mmproj projection_dim %d != model hidden_size %d\n",
+                         vision_->config().out_hidden_size, engine_.config().hidden_size);
+            vision_.reset();
+        } else {
+            std::printf("[Qwen4ExpServer] Vision tower loaded from %s (depth=%d, H=%d -> %d, GPU)\n",
+                        mmproj_path.c_str(), vision_->config().depth,
+                        vision_->config().hidden_size, vision_->config().out_hidden_size);
+        }
+    } else if (cfg_.vision_enabled && !mmproj_path.empty()) {
         try {
             vision_ = std::make_unique<VisionTower>();
-            vision_->load_from_gguf(mmproj_path);
+            vision_->load_from_gguf(mmproj_path, cfg_.device_id);
             if (vision_->config().out_hidden_size != engine_.config().hidden_size) {
                 throw std::runtime_error("mmproj projection_dim " +
                                          std::to_string(vision_->config().out_hidden_size) +
                                          " != model hidden_size " +
                                          std::to_string(engine_.config().hidden_size));
             }
-            std::printf("[Qwen4ExpServer] Vision tower loaded from %s (depth=%d, H=%d -> %d, 0 B VRAM)\n",
+            std::printf("[Qwen4ExpServer] Vision tower loaded from %s (depth=%d, H=%d -> %d)\n",
                         mmproj_path.c_str(), vision_->config().depth,
                         vision_->config().hidden_size, vision_->config().out_hidden_size);
         } catch (const std::exception& e) {

@@ -270,17 +270,32 @@ void respond_invalid_visual(httplib::Response& res, const std::string& client_me
 
 OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
                                    const Qwen4Tokenizer& tokenizer,
-                                   const ServerConfig& cfg)
+                                   const ServerConfig& cfg,
+                                   std::unique_ptr<VisionTower> preloaded_vision)
     : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg) {
-    // Eagerly load the vision tower when a model directory is provided so the
-    // first multimodal request doesn't pay the weight-load cost. Failure is
-    // non-fatal for text traffic: the server keeps serving, and a request that
-    // carries image/video blocks is answered with HTTP 400 (vision_unavailable)
-    // instead of running bare placeholder tokens through a text-only model.
-    if (cfg_.vision_enabled && !cfg_.model_dir.empty()) {
+    // The vision tower is normally preloaded in main() before the engine arena is
+    // frozen so its GPU buffers are allocated before runtime decode/verify starts.
+    // If no preloaded tower is supplied (library/tests), fall back to loading it
+    // here. Failure is non-fatal for text traffic: the server keeps serving, and a
+    // request carrying image/video blocks is rejected with HTTP 400.
+    if (preloaded_vision) {
+        vision_ = std::move(preloaded_vision);
+        if (!vision_->loaded()) {
+            vision_.reset();
+        } else if (static_cast<int>(vision_->config().out_hidden_size) != ModelConfig::HIDDEN_SIZE) {
+            std::fprintf(stderr,
+                         "[nefon-serve] vision tower load failed (out_hidden_size %d != %d); "
+                         "image/video requests will be rejected with HTTP 400\n",
+                         vision_->config().out_hidden_size, ModelConfig::HIDDEN_SIZE);
+            vision_.reset();
+        } else {
+            std::fprintf(stderr, "[nefon-serve] vision tower loaded from %s\n",
+                         cfg_.model_dir.c_str());
+        }
+    } else if (cfg_.vision_enabled && !cfg_.model_dir.empty()) {
         try {
             vision_ = std::make_unique<VisionTower>();
-            vision_->load_from_model_dir(cfg_.model_dir);
+            vision_->load_from_model_dir(cfg_.model_dir, cfg_.device_id);
             if (static_cast<int>(vision_->config().out_hidden_size) != ModelConfig::HIDDEN_SIZE) {
                 throw std::runtime_error("vision out_hidden_size " +
                                          std::to_string(vision_->config().out_hidden_size) +

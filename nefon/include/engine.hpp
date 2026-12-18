@@ -237,7 +237,7 @@ public:
     bool has_mtp() const { return weights_.mtp.loaded; }
     bool has_spec_drafter() const { return dflash2_.loaded() || dfly2_.loaded || weights_.mtp.loaded; }
     bool has_ngram_lookup_match(int64_t pending_token) const {
-        if (!cfg_.ngram_draft) return false;
+        if (!cfg_.ngram_draft || ngram_cool_ > 0) return false;
         int64_t tmp[4];
         return lookup_ngram_draft(pending_token, 4, tmp) >= 2;
     }
@@ -261,9 +261,11 @@ public:
             return decode_step_speculative_dflash2(pending_token, draft_k, params, step_counter);
         }
         int64_t lookup_draft[4] = {};
+        if (ngram_cool_ > 0) --ngram_cool_;
         const int max_lk = std::min({4, std::max(draft_k, 2),
                                      std::max(0, total_context_capacity() - kv_.seq_len - 1)});
-        const int lk = (max_lk >= 2 && cfg_.ngram_draft) ? lookup_ngram_draft(pending_token, max_lk, lookup_draft) : 0;
+        const int lk = (ngram_cool_ == 0 && max_lk >= 2 && cfg_.ngram_draft)
+            ? lookup_ngram_draft(pending_token, max_lk, lookup_draft) : 0;
         if (lk >= 2 && (!weights_.mtp.loaded || dfly2_.loaded || lk <= mtp_window_capacity() - 1)) {
             return decode_step_speculative_external(pending_token, lookup_draft, lk, params, step_counter);
         }
@@ -347,6 +349,10 @@ private:
     // the compressed prefix sweep has no per-token target hidden states to feed it.
     bool mtp_rel_window_ = false;
     bool mtp_rel_have_prev_ = false;
+    // Ngram 4-gram draft health: after consecutive zero-acceptance draft steps, suppress
+    // ngram drafting briefly so neural MTP (or M=1) can take over instead of starving S=0 forever.
+    int  ngram_zero_streak_ = 0;
+    int  ngram_cool_ = 0;
     PrefixRingCache prefix_ring_;
     DFly2Weights dfly2_;
     Qwen4DFlash2 dflash2_;

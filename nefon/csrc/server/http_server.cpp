@@ -931,7 +931,7 @@ struct OpenAiHttpServer::BatchScheduler {
                         const int spec_room = (owner.engine_.has_dflash2() || owner.engine_.has_dfly2() || !owner.engine_.has_mtp())
                             ? (slot_cap - owner.engine_.seq_len() - 1)
                             : std::min(slot_cap - owner.engine_.seq_len() - 1, owner.engine_.mtp_window_capacity() - 1);
-                        const bool can_spec = (a.spec.use_spec || owner.engine_.has_ngram_lookup_match(a.pending_tok)) && (spec_room >= 1);
+                        const bool can_spec = (a.spec.use_spec || (!owner.engine_.has_spec_drafter() && owner.engine_.has_ngram_lookup_match(a.pending_tok))) && (spec_room >= 1);
                         bool finished = false;
                         if (can_spec) {
                             const int k_req = std::min(a.spec.cur_k, spec_room);
@@ -1325,9 +1325,9 @@ void OpenAiHttpServer::run() {
         }
 
         const bool stream = (body.contains("stream") && body["stream"].is_boolean()) ? body["stream"].get<bool>() : false;
-        const float temperature = json_float_or(body, "temperature", 0.6f);
-        const float top_p = json_float_or(body, "top_p", 0.95f);
-        const int top_k = json_int_or(body, "top_k", 64);
+        const float temperature = json_float_or(body, "temperature", cfg_.default_temperature);
+        const float top_p = json_float_or(body, "top_p", cfg_.default_top_p);
+        const int top_k = json_int_or(body, "top_k", cfg_.default_top_k);
         int max_tokens = cfg_.default_max_tokens;
         if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
             max_tokens = body["max_tokens"].get<int>();
@@ -1681,7 +1681,7 @@ void OpenAiHttpServer::run() {
                     const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2() || !engine_.has_mtp())
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_window_capacity() - 1);
-                    const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
+                    const bool can_spec = !force_tool.active() && (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, spec_room);
                         auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -2186,7 +2186,7 @@ void OpenAiHttpServer::run() {
                         const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2() || !engine_.has_mtp())
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_window_capacity() - 1);
-                        const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
+                        const bool can_spec = !force_tool.active() && (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, spec_room);
                             auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -2357,9 +2357,9 @@ void OpenAiHttpServer::run() {
         }
 
         const bool stream = (body.contains("stream") && body["stream"].is_boolean()) ? body["stream"].get<bool>() : false;
-        const float temperature = json_float_or(body, "temperature", 0.6f);
-        const float top_p = json_float_or(body, "top_p", 0.95f);
-        const int top_k = json_int_or(body, "top_k", 64);
+        const float temperature = json_float_or(body, "temperature", cfg_.default_temperature);
+        const float top_p = json_float_or(body, "top_p", cfg_.default_top_p);
+        const int top_k = json_int_or(body, "top_k", cfg_.default_top_k);
         int max_tokens = cfg_.default_max_tokens;
         if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
             max_tokens = body["max_tokens"].get<int>();
@@ -2544,7 +2544,7 @@ void OpenAiHttpServer::run() {
                     const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2() || !engine_.has_mtp())
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_window_capacity() - 1);
-                    const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
+                    const bool can_spec = !force_tool.active() && (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, spec_room);
                         auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -2897,7 +2897,7 @@ void OpenAiHttpServer::run() {
                         const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2() || !engine_.has_mtp())
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_window_capacity() - 1);
-                        const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
+                        const bool can_spec = !force_tool.active() && (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, spec_room);
                             auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);

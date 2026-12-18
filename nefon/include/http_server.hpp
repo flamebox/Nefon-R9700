@@ -41,6 +41,10 @@ struct ServerConfig {
     // Cap on <think> tokens per request, so a turn still ends in an answer or tool call:
     // >0 fixed budget, 0 = half of the request's max_tokens, <0 off (the default: forcing
     // </think> changes what the model writes, so an operator has to ask for it).
+    // Default sampling settings used when a request omits them (CLI --temperature/--top-p/--top-k).
+    float default_temperature = 0.6f;
+    float default_top_p = 0.95f;
+    int default_top_k = 64;
     int think_budget = -1;
     // Derive a thinking budget from the request's reasoning_effort (see effort_think_budget) when the
     // request sends no explicit budget. Off by default for the same reason as think_budget.

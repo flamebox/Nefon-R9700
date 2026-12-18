@@ -161,6 +161,21 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
         else if (a == "--draft-k") { opt.ecfg.dfly2_draft_k = std::stoi(next()); opt.ecfg.dfly2_draft_k_explicit = true; }
         else if (a == "--no-ngram-draft") { opt.ecfg.ngram_draft = false; opt.scfg.ngram_draft = false; }
+        else if (a == "--temperature") {
+            float v = std::stof(next());
+            if (!(v >= 0.0f && v <= 2.0f)) throw std::invalid_argument("--temperature must be in [0, 2]");
+            opt.scfg.default_temperature = v;
+        }
+        else if (a == "--top-p") {
+            float v = std::stof(next());
+            if (!(v > 0.0f && v <= 1.0f)) throw std::invalid_argument("--top-p must be in (0, 1]");
+            opt.scfg.default_top_p = v;
+        }
+        else if (a == "--top-k") {
+            int v = std::stoi(next());
+            if (v < 0) throw std::invalid_argument("--top-k must be >= 0");
+            opt.scfg.default_top_k = v;
+        }
         else if (a == "--photon") { opt.ecfg.load_photon = true; opt.ecfg.photon_path = next(); }
         else if (a == "--lora") opt.ecfg.lora_dir = next();
         else if (a == "--lora-scale") {
@@ -359,6 +374,7 @@ inline void print_serve_usage() {
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--mtp-kv-tokens <tok>] [--default-max-tokens 4096] "
+                "[--temperature <f>] [--top-p <f>] [--top-k <n>] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"

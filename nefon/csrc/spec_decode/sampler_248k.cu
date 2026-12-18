@@ -298,7 +298,8 @@ void sampler_sum_check_s2_kernel(
     int32_t* __restrict__ row_sparse_ok,
     float top_p,
     int top_k,
-    int NB
+    int NB,
+    int V
 ) {
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
@@ -319,12 +320,29 @@ void sampler_sum_check_s2_kernel(
         const uint32_t cnt = cand_cnt[b];
         const bool cnt_ok  = (cnt > 0u && cnt <= static_cast<uint32_t>(SAMPLER_MAX_CAND));
         const bool has_topp = (top_p > 0.0f && top_p < 0.9999f);
-        const float req_mass = has_topp ? top_p : 0.999999f;
-        const bool topp_ok = (z_cand >= req_mass * z_full);
-        // When top_p < 0.9999 and z_cand >= top_p * z_full, the entire nucleus is strictly inside cand[0..cnt-1],
-        // so any top_k >= cnt is automatically superseded by top_p (100% mathematically exact!).
-        const bool topk_ok = (top_k <= 0) || (cnt >= static_cast<uint32_t>(top_k)) || (has_topp && topp_ok);
-        row_sparse_ok[b] = (cnt_ok && topk_ok && topp_ok) ? 1 : 0;
+        const bool has_topk = (top_k > 0 && top_k < V);
+        // Exactness conditions for sampling inside the compacted candidate buffer:
+        //  - top_p active: the whole nucleus must sit inside candidates (z_cand >= top_p * z_full);
+        //    any top_k truncation can only remove more tokens inside that nucleus.
+        //  - top_p disabled but top_k active: the kept set is exactly the global top_k tokens, which
+        //    are all inside candidates iff cnt >= top_k (no need for 99.9999% tail mass!).
+        //  - neither filter (top_p=1 & top_k=0): full vocab needs ~all tail mass, else full fallback.
+        bool support_ok;
+        if (has_topp) {
+            support_ok = (z_cand >= top_p * z_full);
+        } else if (has_topk) {
+            // If cnt >= top_k, the kept top_k tokens are all inside the candidate buffer (exact).
+            // If cnt < top_k, the missing tail tokens each have p <= 1e-5 * p_max (candidate
+            // threshold), so for small top_k (<= 64) the omitted top_k truncation mass is
+            // <= top_k * 1e-5 (<= 6.4e-4 TVD) — keep the fast path instead of the slow full-vocab
+            // single-CTA fallback. Larger top_k stays exact via the full fallback.
+            support_ok = (cnt >= static_cast<uint32_t>(top_k)) ||
+                         (cnt > 0u && top_k <= 64) ||
+                         (z_cand >= 0.999999f * z_full);
+        } else {
+            support_ok = (z_cand >= 0.999999f * z_full);
+        }
+        row_sparse_ok[b] = (cnt_ok && support_ok) ? 1 : 0;
     }
 }
 
@@ -560,6 +578,42 @@ void sampler_single_sparse_or_fallback_kernel(
 
     // Rare exact full-248K fallback (WAR-race-free!)
     const float mx = row_max[0];
+    const bool no_filter = !(top_p > 0.0f && top_p < 0.9999f) && (top_k <= 0 || top_k >= V);
+    if (no_filter) {
+        // Fast on-the-fly full-vocab sampling (top_p=1 / top_k=0): no V-float temp buffer.
+        const int chunk = (V + 255) / 256;
+        const int v_st = tid * chunk;
+        const int v_en = min(V, v_st + chunk);
+        float lsum = 0.0f;
+        for (int v = v_st; v < v_en; ++v) lsum += __expf((logits[v] - mx) * inv_temp);
+        __shared__ float s_stripe[256];
+        __shared__ int   s_cb;
+        __shared__ float s_rem;
+        s_stripe[tid] = lsum;
+        __syncthreads();
+        if (tid == 0) {
+            float tz = 0.0f;
+            for (int t = 0; t < 256; ++t) tz += s_stripe[t];
+            float target = philox_uniform01(seed, step_counter, 0x100u) * tz;
+            float acc = 0.0f; int cb = 255;
+            for (int t = 0; t < 256; ++t) {
+                if (acc + s_stripe[t] >= target && s_stripe[t] > 0.0f) { cb = t; break; }
+                acc += s_stripe[t];
+            }
+            s_cb = cb; s_rem = target - acc;
+        }
+        __syncthreads();
+        if (tid == s_cb) {
+            float acc = 0.0f;
+            int chosen = v_st;
+            for (int v = v_st; v < v_en; ++v) {
+                float w = __expf((logits[v] - mx) * inv_temp);
+                if (w > 0.0f) { chosen = v; acc += w; if (acc >= s_rem) break; }
+            }
+            *out_token = static_cast<int64_t>(chosen);
+        }
+        return;
+    }
     for (int i = tid; i < V; i += 256) {
         fallback_probs[i] = __expf((logits[i] - mx) * inv_temp) * inv_z;
     }
@@ -858,6 +912,98 @@ void sampler_speculative_sparse_accept_kernel(
     }
 
     // RARE EXACT FULL-248K FALLBACK (WAR-race-free!)
+    // Fast path for unfiltered full-vocab sampling (top_p=1 / top_k=0, one-hot greedy draft):
+    // acceptance is a direct logit lookup at the draft token and the final row is sampled by a
+    // streaming inverse-CDF scan — no B*V float materialization in global memory.
+    const bool no_filter = !(top_p > 0.0f && top_p < 0.9999f) && (top_k <= 0 || top_k >= V);
+    const bool fast_full = no_filter && draft_probs_full == nullptr && draft_probs_sub == nullptr;
+    if (fast_full) {
+        __shared__ int s_acc2;
+        if (tid == 0) s_acc2 = K;
+        __syncthreads();
+        for (int i = 0; i < K; ++i) {
+            if (s_acc2 < K) break;
+            const int64_t dt = draft_tokens[i];
+            if (tid == 0) {
+                float p_dt = 0.0f;
+                if (dt >= 0 && dt < V) {
+                    p_dt = __expf((target_logits[static_cast<size_t>(i) * V + dt] - row_max[i]) * inv_temp)
+                         * row_inv_z[i];
+                }
+                const float u = philox_uniform01(seed, step_counter, static_cast<uint32_t>(i));
+                if (u <= p_dt) out_emitted[i] = dt;
+                else s_acc2 = i;
+            }
+            __syncthreads();
+        }
+        const int a = s_acc2;
+        if (tid == 0) *out_num_accepted = a;
+        const float mx_a = row_max[a];
+        const float* lrow_a = target_logits + static_cast<size_t>(a) * V;
+        int64_t excl = (a < K) ? draft_tokens[a] : -1;
+        const int chunk = (V + 255) / 256;
+        const int v_st = tid * chunk;
+        const int v_en = min(V, v_st + chunk);
+        auto w_at = [&](int v) -> float {
+            if (v == excl) return 0.0f;
+            return __expf((lrow_a[v] - mx_a) * inv_temp);
+        };
+        __shared__ float s_stripe[256];
+        __shared__ int   s_cb;
+        __shared__ float s_rem;
+        __shared__ int   s_zero;
+        float lsum = 0.0f;
+        for (int v = v_st; v < v_en; ++v) lsum += w_at(v);
+        s_stripe[tid] = lsum;
+        __syncthreads();
+        if (tid == 0) {
+            float tz = 0.0f;
+            for (int t = 0; t < 256; ++t) tz += s_stripe[t];
+            if (tz > 0.0f) {
+                const float u_samp = philox_uniform01(seed, step_counter, 0x100u + static_cast<uint32_t>(a));
+                float target = u_samp * tz;
+                float acc = 0.0f; int cb = 255;
+                for (int t = 0; t < 256; ++t) {
+                    if (acc + s_stripe[t] >= target && s_stripe[t] > 0.0f) { cb = t; break; }
+                    acc += s_stripe[t];
+                }
+                s_cb = cb; s_rem = target - acc; s_zero = 0;
+            } else {
+                s_zero = 1;
+            }
+        }
+        __syncthreads();
+        if (s_zero) {
+            excl = -1;
+            float lsum2 = 0.0f;
+            for (int v = v_st; v < v_en; ++v) lsum2 += w_at(v);
+            s_stripe[tid] = lsum2;
+            __syncthreads();
+            if (tid == 0) {
+                float tz = 0.0f;
+                for (int t = 0; t < 256; ++t) tz += s_stripe[t];
+                const float u_samp = philox_uniform01(seed, step_counter, 0x100u + static_cast<uint32_t>(a));
+                float target = u_samp * tz;
+                float acc = 0.0f; int cb = 255;
+                for (int t = 0; t < 256; ++t) {
+                    if (acc + s_stripe[t] >= target && s_stripe[t] > 0.0f) { cb = t; break; }
+                    acc += s_stripe[t];
+                }
+                s_cb = cb; s_rem = target - acc;
+            }
+        }
+        __syncthreads();
+        if (tid == s_cb) {
+            float acc = 0.0f;
+            int chosen = v_st;
+            for (int v = v_st; v < v_en; ++v) {
+                float w = w_at(v);
+                if (w > 0.0f) { chosen = v; acc += w; if (acc >= s_rem) break; }
+            }
+            out_emitted[a] = static_cast<int64_t>(chosen);
+        }
+        return;
+    }
     __shared__ uint32_t s_cnt;
     __shared__ float    s_mass;
     for (int b = 0; b <= K; ++b) {
@@ -1041,7 +1187,7 @@ void launch_sample_single_248k(
     sampler_exp_sum_compact_s1_kernel<<<dim3(NB, 1), 256, 0, stream>>>(
         d_logits, row_max, blk_buf, blk_cand_sum, cand_ids, cand_exp, cand_cnt, inv_temp, V);
     sampler_sum_check_s2_kernel<<<1, 128, 0, stream>>>(
-        blk_buf, blk_cand_sum, cand_cnt, row_inv_z, sparse_ok, params.top_p, params.top_k, NB);
+        blk_buf, blk_cand_sum, cand_cnt, row_inv_z, sparse_ok, params.top_p, params.top_k, NB, V);
     sampler_single_sparse_or_fallback_kernel<<<1, 256, 0, stream>>>(
         d_logits, row_max, row_inv_z, cand_ids, cand_exp, cand_cnt, sparse_ok, fb_probs,
         inv_temp, params.top_p, params.top_k, V, params.seed, step_counter, d_out_token);
@@ -1098,7 +1244,7 @@ void launch_speculative_verify_248k(
     sampler_exp_sum_compact_s1_kernel<<<dim3(NB, B), 256, 0, stream>>>(
         d_target_logits, row_max, blk_buf, blk_cand_sum, cand_ids, cand_prob, cand_cnt, inv_temp, V);
     sampler_sum_check_s2_kernel<<<B, 128, 0, stream>>>(
-        blk_buf, blk_cand_sum, cand_cnt, row_inv_z, sparse_ok, params.top_p, params.top_k, NB);
+        blk_buf, blk_cand_sum, cand_cnt, row_inv_z, sparse_ok, params.top_p, params.top_k, NB, V);
     sampler_batch_sparse_truncate_kernel<<<B, 256, 0, stream>>>(
         row_inv_z, cand_ids, cand_prob, cand_cnt, sparse_ok, params.top_p, params.top_k);
     sampler_speculative_sparse_accept_kernel<<<1, 256, 0, stream>>>(

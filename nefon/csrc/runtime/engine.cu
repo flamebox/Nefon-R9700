@@ -6555,6 +6555,17 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
     if (lazy_active_) {
         maybe_lazy_refresh_decode();
     }
+    // Track ngram-draft health: 2 consecutive zero-accept drafts put ngram on cooldown so
+    // MTP / adaptive controller can recover instead of repeating a stale 4-gram continuation.
+    if (res.num_accepted_drafts == 0) {
+        if (++ngram_zero_streak_ >= 2) {
+            ngram_cool_ = 64;
+            ngram_zero_streak_ = 0;
+        }
+    } else {
+        ngram_zero_streak_ = 0;
+        ngram_cool_ = 0;
+    }
     return res;
 }
 

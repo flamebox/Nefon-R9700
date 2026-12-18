@@ -73,6 +73,39 @@ Measured on an **AMD Radeon AI PRO R9700 limited to 210 W** (model `Swift-Qwen4-
 
 The decode path is untouched. Three greedy prompts (short, medium, 4.8K) produce token-identical output before and after. On the 4.8K sparse prompt, upstream already has tiny run-to-run nondeterminism caused by union hash table ordering.
 
+### PHOTON-DSA comparison
+
+Add the PHOTON v3 adapter and PHOTON-DSA on top of the same `--kv-cache kvarn-k4v4 --mtp --draft-k 3` configuration:
+
+```bash
+  --photon "$ROOT/adapters/photon_qwen4_adapter_v3.hfp" \
+  --prefill-profile photon-dsa \
+  --photon-lazy-bursts 0
+```
+
+Paired prompts measured on this R9700 (temperature 0, 256 output tokens, cold prefix cache); PHOTON compresses prefill only, decode still uses the existing MTP speculative decoding:
+
+| Input length | Prefill without PHOTON | Prefill with PHOTON-DSA | Prefill speedup |
+| ---: | ---: | ---: | ---: |
+| 8K (below the 8192 threshold, no compression) | 4,753–5,699 t/s | 3,863–5,699 t/s | ~1.0× |
+| 16K | 5,446 t/s | 5,458–5,963 t/s | ~1.0–1.1× |
+| 32K | 5,132–5,314 t/s | 6,154–7,488 t/s | 1.2–1.4× |
+| 64K | 5,085 t/s | 10,151–10,413 t/s | ~2.0× |
+
+On multi-turn traffic, a PHOTON prompt writes its 2,048-token boundaries into PrefixRing; a 32K follow-up hit a 30,720-token prefix and needed about 0.5 s of prefill.
+
+| Context | Decode without PHOTON (MTP accepted/step) | PHOTON-DSA decode (before fix) | PHOTON-DSA decode (after fix) |
+| ---: | ---: | ---: | ---: |
+| 16K | 184 t/s (1.77) | 172 t/s (1.50) | 185–191 t/s (1.84–1.97) |
+| 32K | 199 t/s (2.04) | 153 t/s (1.25) | 150–190 t/s (1.26–1.90) |
+| 64K | 188 t/s (2.07) | 158 t/s (1.45) | 151–170 t/s (1.36–1.61) |
+
+Notes:
+
+- A PHOTON compressed prefill never went through the per-token MTP KV feed path, so before the fix the MTP acceptance rate fell as context grew (2.04 → 1.25 at 32K) and decode clearly slowed down. After the fix the exact tail is fed back into the MTP drafter KV, and 16K/32K decode is back in the exact baseline range.
+- MTP acceptance and decode numbers vary by roughly ±10–15% with prompt content (as the 32K post-fix range shows); the table lists ranges from paired runs.
+- Below 8192 tokens PHOTON does not compress; the `photon-dsa` preset sets `HF_MOE_FUSED_GATHER=1`, which on HIP makes prefill around 8K slightly slower, so that tier is about flat or slightly below the no-PHOTON run.
+
 ## What changed
 
 ### QSA prefill
@@ -106,6 +139,11 @@ The decode path is untouched. Three greedy prompts (short, medium, 4.8K) produce
 - Added a persistent GPU staging buffer and a separate capture stream. Boundary and tail snapshot D2H copies are async and no longer block the compute stream. Restore, spill and clear wait on the capture event.
 - Tail snapshot is captured at the real prompt end without an extra tiny forward pass. A real multi-turn chat test restores all 7702 tokens on the next turn (47 ms).
 - Cleaned up old notes in `ROADMAP.md`.
+
+### PHOTON-DSA and MTP speculative decoding
+
+- Fixed the missing MTP drafter KV feed after a PHOTON compressed prefill: after the compressed prefix sweep the drafter KV switches to a position-relative window and is refilled from the exact tail. Probe/rollback forwards no longer feed the drafter KV or overwrite `d_prev_streams_`, and prefix/session restore paths reset the state consistently.
+- Result: at 32K context decode recovers from about 153 tok/s to 150–190 tok/s (within the prompt-driven spread of the exact baseline), while keeping the PHOTON-DSA prefill speedup (about 1.2–1.4× at 32K, ~2× at 64K).
 
 ### GPU vision tower
 

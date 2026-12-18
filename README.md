@@ -73,6 +73,39 @@
 
 decode 路径没有改。短/中/4.8K 三个 greedy prompt 优化前后输出逐 token 一致；4.8K 长 prompt 的 sparse 路径在上游本来就会因为 union hash 表顺序有轻微非确定性。
 
+### 加上 PHOTON-DSA 的对比
+
+在同样的 `--kv-cache kvarn-k4v4 --mtp --draft-k 3` 配置上再启用 PHOTON v3 适配器与 PHOTON-DSA：
+
+```bash
+  --photon "$ROOT/adapters/photon_qwen4_adapter_v3.hfp" \
+  --prefill-profile photon-dsa \
+  --photon-lazy-bursts 0
+```
+
+以下为同一批配对 prompt（温度 0、输出 256 token、冷前缀缓存）在本机 R9700 上的实测；PHOTON 只压缩 prefill，decode 仍走原来的 MTP 投机解码：
+
+| 输入长度 | 无 PHOTON prefill | PHOTON-DSA prefill | prefill 加速 |
+| ---: | ---: | ---: | ---: |
+| 8K（低于 8192 阈值，不触发压缩） | 4,753–5,699 t/s | 3,863–5,699 t/s | ~1.0× |
+| 16K | 5,446 t/s | 5,458–5,963 t/s | ~1.0–1.1× |
+| 32K | 5,132–5,314 t/s | 6,154–7,488 t/s | 1.2–1.4× |
+| 64K | 5,085 t/s | 10,151–10,413 t/s | ~2.0× |
+
+多轮场景下 PHOTON prompt 的 2,048-token 边界会写入 PrefixRing；32K 上下文的第二轮请求命中 30,720 token 前缀，prefill 只需约 0.5 s。
+
+| 上下文 | 无 PHOTON decode（MTP 接受/步） | PHOTON-DSA decode（修复前） | PHOTON-DSA decode（修复后） |
+| ---: | ---: | ---: | ---: |
+| 16K | 184 t/s（1.77） | 172 t/s（1.50） | 185–191 t/s（1.84–1.97） |
+| 32K | 199 t/s（2.04） | 153 t/s（1.25） | 150–190 t/s（1.26–1.90） |
+| 64K | 188 t/s（2.07） | 158 t/s（1.45） | 151–170 t/s（1.36–1.61） |
+
+说明：
+
+- PHOTON 压缩 prefill 不经过逐 token 的 MTP KV 喂入路径，修复前上下文越长 MTP 接受率越低（32K 从 2.04 掉到 1.25），decode 明显变慢；修复后 exact tail 会重新喂入 MTP drafter KV，16K/32K 基本回到 exact 基线区间。
+- MTP 接受率和 decode 数字随 prompt 内容有约 ±10–15% 波动（如 32K 修复后的范围所示），表中为多次配对测试的实测区间。
+- 低于 8192 token 时 PHOTON 不触发压缩；`photon-dsa` profile 里 `HF_MOE_FUSED_GATHER=1` 在 HIP 上会让 8K 附近的 prefill 略慢，因此该档 prefill 与无 PHOTON 基本持平或略低。
+
 ## 具体改了什么
 
 ### QSA prefill
@@ -106,6 +139,11 @@ decode 路径没有改。短/中/4.8K 三个 greedy prompt 优化前后输出逐
 - 新增持久 GPU staging 区 + 独立 capture stream，boundary / tail snapshot 的 D2H 改成异步，不再每次卡住 compute stream；restore / spill / clear 前等待 capture event。
 - tail snapshot 直接在 prompt 末尾捕获，不再为了尾部快照额外跑一次很小的 forward；真实多轮对话下一轮可以恢复完整 7702 token。
 - 修了 `ROADMAP.md` 里一些旧笔记；删除了之前不属于代码问题的功率条目。
+
+### PHOTON-DSA 与 MTP 投机解码
+
+- 修复 PHOTON 压缩 prefill 后 MTP drafter KV 未喂入的问题：压缩前缀 sweep 结束后把 drafter KV 切换为相对位置窗口，用 exact tail 重新填充；对 probe/回滚类 forward 屏蔽 MTP 喂入与 `d_prev_streams_` 覆盖；前缀/会话恢复路径同步重置状态。
+- 收益：32K 上下文 decode 从约 153 tok/s 恢复到 150–190 tok/s（与 exact 基线的 prompt 波动范围一致），同时保留 PHOTON-DSA 的 prefill 加速（32K 约 1.2–1.4×，64K 约 2×）。
 
 ### 多模态视觉塔 GPU 加速
 

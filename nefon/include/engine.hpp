@@ -341,6 +341,11 @@ private:
     DualSlotRecurrentState state_;
     QsaPagedKvCache kv_;
     QsaPagedKvCache mtp_kv_;
+    // MTP drafter KV window mode for PHOTON-compressed sessions: the drafter KV only holds
+    // the exact tail (and any subsequent exact tokens) with its own relative counter, since
+    // the compressed prefix sweep has no per-token target hidden states to feed it.
+    bool mtp_rel_window_ = false;
+    bool mtp_rel_have_prev_ = false;
     PrefixRingCache prefix_ring_;
     DFly2Weights dfly2_;
     Qwen4DFlash2 dflash2_;

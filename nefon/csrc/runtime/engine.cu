@@ -1843,6 +1843,11 @@ void HyperFoldEngine::arm_lazy_photon(
 ) {
     if (kv_.d_exact_blk_mask == nullptr || kv_.d_unexact_blk_hits == nullptr || kv_.d_lazy_max_blk == nullptr) return;
     if (comp_end <= comp_start || (comp_start % 4) != 0 || (comp_end % 4) != 0) return;
+    if (weights_.mtp.loaded) {
+        mtp_kv_.reset();
+        mtp_rel_window_ = true;
+        mtp_rel_have_prev_ = false;
+    }
     const int blk_lo = comp_start / 4;
     const int blk_hi = comp_end / 4;
     const int total_blks = (total_M + 3) / 4;
@@ -1898,6 +1903,11 @@ void HyperFoldEngine::arm_lazy_photon_from_leaf(
     const int64_t* tokens, int total_M, const PrefixRingCache::LeafInfo& leaf,
     const std::vector<uint8_t>* restored_exact_mask
 ) {
+    if (weights_.mtp.loaded) {
+        mtp_kv_.reset();
+        mtp_rel_window_ = true;
+        mtp_rel_have_prev_ = false;
+    }
     if (leaf.kv_has_exact_mask && restored_exact_mask != nullptr && !restored_exact_mask->empty() &&
         kv_.d_exact_blk_mask != nullptr && kv_.d_unexact_blk_hits != nullptr && kv_.d_lazy_max_blk != nullptr &&
         leaf.comp_end > leaf.comp_start && (leaf.comp_start % 4) == 0 && (leaf.comp_end % 4) == 0) {
@@ -2103,6 +2113,8 @@ void HyperFoldEngine::reset_state(bool skip_state_reset) {
     }
     kv_.reset();
     mtp_kv_.reset();
+    mtp_rel_window_ = false;
+    mtp_rel_have_prev_ = false;
     dflash2_.reset();
     if (!skip_state_reset) {
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
@@ -2571,21 +2583,44 @@ const float* HyperFoldEngine::forward_tokens(
 
         if (diag_chunk_prof) cudaEventRecord(ce3, stream_compute_);
         // Prefill MTP QSA KV cache BEFORE overwriting d_prev_streams_ with R[past_len + chunk - 1]
-        if (weights_.mtp.loaded) {
-            // Feed (R[past_len-1], tokens[offset]) if continuing from a prior chunk/step
-            if (past_len > 0 && mtp_kv_.seq_len == past_len - 1 && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
-                launch_mtp_prefill_chunk(
-                    d_prev_streams_, tokens + offset, 1, mtp_kv_.seq_len,
-                    weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
-                mtp_kv_.seq_len += 1;
-            }
-            // Feed (d_streams_[0..chunk-2], tokens[offset+1..offset+chunk-1]) for this chunk
-            if (chunk > 1 && mtp_kv_.seq_len == past_len && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
-                const int feed_n = std::min(chunk - 1, mtp_kv_.max_tokens - mtp_kv_.seq_len);
-                launch_mtp_prefill_chunk(
-                    d_streams_, tokens + offset + 1, feed_n, mtp_kv_.seq_len,
-                    weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
-                mtp_kv_.seq_len += feed_n;
+        // Probe/refresh forwards replay tokens and roll the backbone state back, so they must
+        // never touch the drafter KV (or its cached previous hidden state).
+        const bool mtp_probe_forward = (hooks != nullptr || qsa_probe_hooks != nullptr);
+        if (weights_.mtp.loaded && !mtp_probe_forward) {
+            if (mtp_rel_window_) {
+                // Position-relative drafter window after a PHOTON compressed prefix: feed real
+                // tokens from the drafter's own counter (skip the first token of the window,
+                // which has no preceding hidden state inside the window).
+                if (mtp_rel_have_prev_ && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+                    launch_mtp_prefill_chunk(
+                        d_prev_streams_, tokens + offset, 1, mtp_kv_.seq_len,
+                        weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
+                    mtp_kv_.seq_len += 1;
+                }
+                mtp_rel_have_prev_ = true;
+                if (chunk > 1 && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+                    const int feed_n = std::min(chunk - 1, mtp_kv_.max_tokens - mtp_kv_.seq_len);
+                    launch_mtp_prefill_chunk(
+                        d_streams_, tokens + offset + 1, feed_n, mtp_kv_.seq_len,
+                        weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
+                    mtp_kv_.seq_len += feed_n;
+                }
+            } else {
+                // Feed (R[past_len-1], tokens[offset]) if continuing from a prior chunk/step
+                if (past_len > 0 && mtp_kv_.seq_len == past_len - 1 && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+                    launch_mtp_prefill_chunk(
+                        d_prev_streams_, tokens + offset, 1, mtp_kv_.seq_len,
+                        weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
+                    mtp_kv_.seq_len += 1;
+                }
+                // Feed (d_streams_[0..chunk-2], tokens[offset+1..offset+chunk-1]) for this chunk
+                if (chunk > 1 && mtp_kv_.seq_len == past_len && mtp_kv_.seq_len < mtp_kv_.max_tokens) {
+                    const int feed_n = std::min(chunk - 1, mtp_kv_.max_tokens - mtp_kv_.seq_len);
+                    launch_mtp_prefill_chunk(
+                        d_streams_, tokens + offset + 1, feed_n, mtp_kv_.seq_len,
+                        weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
+                    mtp_kv_.seq_len += feed_n;
+                }
             }
         }
 
@@ -2602,7 +2637,7 @@ const float* HyperFoldEngine::forward_tokens(
                                           cudaMemcpyDeviceToDevice, stream_compute_));
             launch_exl3_linear(last_hidden, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
             last_logits_ptr = d_logits_;
-        } else if (weights_.mtp.loaded) {
+        } else if (weights_.mtp.loaded && !mtp_probe_forward) {
             const float* last_streams = d_streams_ + static_cast<size_t>(chunk - 1) * ModelConfig::HC_FLAT_DIM;
             HF_CUDA_CHECK(cudaMemcpyAsync(d_prev_streams_, last_streams,
                                           ModelConfig::HC_FLAT_DIM * sizeof(float),
@@ -3031,7 +3066,17 @@ int HyperFoldEngine::resume_session(const int64_t* tokens, int M) {
     restore_checkpoint(*c);
     kv_.seq_len = c->len;
     prefix_ring_.invalidate_vram_tracking(kv_.seq_len);
-    mtp_kv_.seq_len = std::min(mtp_kv_.seq_len, c->len);
+    const bool photon_compressed_resume =
+        sess_comp_end_ > sess_comp_start_ && photon_.loaded && c->len >= sess_comp_end_;
+    if (photon_compressed_resume) {
+        // Drafter window is position-relative over the exact tail of a PHOTON session;
+        // restart it fresh so the resumed turn's exact suffix refills it from 0.
+        mtp_kv_.reset();
+        mtp_rel_window_ = true;
+        mtp_rel_have_prev_ = false;
+    } else {
+        mtp_kv_.seq_len = std::min(mtp_kv_.seq_len, c->len);
+    }
     if (dflash2_.loaded()) dflash2_.set_ctx_len(std::min(dflash2_.ctx_len(), c->len));
     recent_tokens_.clear();
     if (kv_.kvarn_mode != kvarn::KVarNMode::OFF && prefix_ring_.enabled() && prefix_ring_.tail_slots() > 0) {
@@ -3289,6 +3334,8 @@ void HyperFoldEngine::end_guest() {
     disarm_lazy_photon();
     has_photon_gdn_anchor_ = false;
     mtp_kv_.reset();
+    mtp_rel_window_ = false;
+    mtp_rel_have_prev_ = false;
     recent_tokens_.clear();
 }
 
@@ -4506,6 +4553,15 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
 
         kv_.seq_len += (cfg_.photon_mode_b ? M_c : win);
         pos += win;
+    }
+
+    // The compressed prefix sweep above never touches the MTP drafter KV (it has no per-token
+    // target hidden states to feed). Restart the drafter window here so the exact tail below is
+    // fed from its own relative counter instead of the stale front-anchor entries.
+    if (weights_.mtp.loaded) {
+        mtp_kv_.reset();
+        mtp_rel_window_ = true;
+        mtp_rel_have_prev_ = false;
     }
 
     // === ISSUE #5 POST-STAGE-2 SURGICAL DIAGNOSTIC INJECTION & TELEMETRY ===

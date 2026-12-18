@@ -16,6 +16,47 @@ struct PhotonGdnLayerGate;
 struct QsaPhotonCoarseHooks;
 struct Tier2ColdKvPool;
 
+// Device-resident state for the graph-captured MTP draft step.
+// Host writes the initial token id / KV position / step index once per decode step;
+// each captured draft step reads tok+pos, samples the next greedy token back into tok,
+// records it into d_seq[step], then advances pos and step on-device (zero host sync).
+struct alignas(16) MtpDraftState {
+    int64_t tok;   // current token id (embed gather input; overwritten with sampled next token)
+    int32_t pos;   // current drafter KV position (passed as d_past_len; incremented per step)
+    int32_t step;  // draft step index 0..draft_k-1; incremented per step
+};
+
+// Device-resident verify header for the GPU-packed verify graph (zero host packet copy).
+struct alignas(16) VerifyHdr {
+    int64_t ple_last0; // PLE token history id 0
+    int64_t ple_last1; // PLE token history id 1
+    int32_t past_len;  // absolute verify start position
+    int32_t branch_b;  // branch_b_idx (0 = linear)
+};
+
+// Ngram hash metadata uploaded once to device for GPU-side verify packet preparation.
+struct NgramMeta {
+    uint64_t mult[3];            // layer multipliers
+    int64_t  vocab[16];          // per-head vocab sizes
+    int64_t  offset[16];         // per-head row offsets in ngram table
+};
+
+// GPU-side verify packet fill: gathers BF16 embed rows and 16 EXL3 ngram rows per token
+// directly from the device-accessible (mapped pinned) host tables, using device token ids.
+void launch_verify_prepare_packet(
+    const int64_t* d_tokens,       // [M] device verify token ids
+    int M,
+    const VerifyHdr* d_hdr,        // device verify header (ple history / past_len / branch_b)
+    const __nv_bfloat16* embed_table_dev,
+    const int16_t* ngram_table_dev,
+    const NgramMeta* d_meta,
+    __nv_bfloat16* embed_out,      // [M, HIDDEN_SIZE]
+    int16_t* ngram_rows_out,       // [M * PLE_NUM_HEADS, PLE_ROW_WORDS]
+    int32_t* out_past_len,
+    int32_t* out_branch_b,
+    cudaStream_t stream
+);
+
 // ============================================================================
 // Dual-Slot Recurrent States (30x GDN + 1x PLE dilated conv1d, 124 MiB total)
 // ============================================================================
@@ -479,6 +520,48 @@ void launch_mtp_single_step(
     cublasHandle_t cublas,
     cudaStream_t stream
 );
+// Graph-capture-safe single MTP draft step:
+//  - gathers token embedding from device-accessible (mapped pinned) `embed_table_dev`
+//  - runs the drafter layer in-place on `d_streams_work` (caller seeds it from d_prev_streams_)
+//  - reads token id & KV position from device `d_state` (no host sync inside)
+//  - samples greedy next token into `d_state->tok`, records it to `d_seq_out[step]`,
+//    and advances `d_state->pos` / `d_state->step`.
+void launch_mtp_single_step_graphed(
+    const __nv_bfloat16* embed_table_dev,
+    MtpDraftState* d_state,
+    int64_t* d_seq_out,
+    float* d_streams_work,
+    const Qwen4ModelWeights& weights,
+    QsaPagedKvCache& mtp_kv,
+    float* d_out_logits,
+    void* scratch,
+    cublasHandle_t cublas,
+    bool force_sparse,
+    cudaStream_t stream
+);
+// Drafter-only 4-bit lm_head helpers (group-64 symmetric int4 packed + fp16 scales, built from
+// the EXL3 6-bit lm_head at load time; used only for greedy draft argmax, exact verify unchanged).
+void launch_draft_lm_head_int4_m1(
+    const half* x_rot,            // [K] WHT128(suh * hidden)
+    const uint8_t* packed,        // [N, K/2] nibble-packed rows (even elem low nibble)
+    const half* scales,           // [N, K/64]
+    int K, int N,
+    float* out_logits,            // [N]
+    cudaStream_t stream
+);
+namespace inkling2 {
+void launch_build_draft_lm_head_int4(
+    const uint16_t* trellis,
+    const half* svh,
+    int K, int N, int bits,
+    uint8_t* out_packed,
+    half* out_scales,
+    float* tmp_f32,
+    half* tmp_f16,
+    int chunk_rows,
+    cudaStream_t stream
+);
+} // namespace inkling2
 void launch_mtp_prefill_chunk(
     const float* d_in_streams,   // [M, 8192] FP32 backbone streams for positions mtp_pos..mtp_pos+M-1
     const int64_t* tokens_next,  // [M] host token IDs for positions mtp_pos+1..mtp_pos+M

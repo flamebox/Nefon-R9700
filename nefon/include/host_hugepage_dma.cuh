@@ -124,9 +124,21 @@ public:
     const int16_t* ngram_table_ptr() const { return static_cast<const int16_t*>(ngram_region_.ptr); }
     size_t ngram_table_bytes() const { return ngram_region_.bytes; }
     const int16_t* ngram_row_ptr(int64_t row_id) const;
+    // Device-accessible view of the 9.84 GiB EXL3-4bpw ngram table (mapped pinned region).
+    const int16_t* ngram_table_dev_ptr() const {
+        return reinterpret_cast<const int16_t*>(ngram_region_.ptr);
+    }
+    // Ngram hash metadata (populated during weight load).
+    const int64_t* head_offsets() const { return head_offsets_; }
+    const int64_t* head_vocab_sizes() const { return head_vocab_sizes_; }
+    const int64_t* layer_multipliers() const { return layer_multipliers_; }
 
     __nv_bfloat16* embed_table_ptr() { return static_cast<__nv_bfloat16*>(embed_region_.ptr); }
     const __nv_bfloat16* embed_table_ptr() const { return static_cast<const __nv_bfloat16*>(embed_region_.ptr); }
+    // Device-accessible view of the lossless BF16 embed table. The pinned region is registered
+    // with cudaHostRegisterMapped, so under UVA / KFD SVM the host pointer is directly readable
+    // from device kernels (used by the zero-host-sync MTP draft gather kernel).
+    const __nv_bfloat16* embed_table_dev_ptr() const { return embed_table_ptr(); }
     size_t embed_table_bytes() const { return embed_region_.bytes; }
 
     void* prefix_ring_ptr() { return prefix_ring_region_.ptr; }

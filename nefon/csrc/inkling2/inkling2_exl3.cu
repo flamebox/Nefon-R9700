@@ -2153,6 +2153,44 @@ void moe_exl3_w2_batched_wmma_kernel(
 }
 #endif
 
+// Quantize a row-major [rows, K] FP16 matrix to symmetric group-64 int4 (nibble-packed, even
+// element in the low nibble of each byte) + per-group FP16 scales. One warp per (row, group).
+__global__ __launch_bounds__(256)
+void quantize_draft_lm_head_int4_kernel(
+    const half* __restrict__ w_nk,
+    int rows, int K,
+    uint8_t* __restrict__ q_out,
+    half* __restrict__ scales_out
+) {
+    constexpr int GS = 64;
+    const int ngroups = K / GS;
+    const int gw   = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int total = rows * ngroups;
+    if (gw >= total) return;
+    const int row = gw / ngroups;
+    const int g   = gw - row * ngroups;
+    const int k0  = g * GS + lane * 2;
+    const uint32_t raw = *reinterpret_cast<const uint32_t*>(
+        w_nk + static_cast<size_t>(row) * K + k0);
+    const half2 hv = *reinterpret_cast<const half2*>(&raw);
+    const float v0 = __low2float(hv);
+    const float v1 = __high2float(hv);
+    float amax = fmaxf(fabsf(v0), fabsf(v1));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const float scale = amax / 7.0f;
+    const float inv   = (amax > 1e-8f) ? (7.0f / amax) : 0.0f;
+    int q0 = __float2int_rn(v0 * inv);
+    int q1 = __float2int_rn(v1 * inv);
+    q0 = max(-7, min(7, q0));
+    q1 = max(-7, min(7, q1));
+    const uint8_t byte = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+    q_out[static_cast<size_t>(row) * (K / 2) + g * (GS / 2) + lane] = byte;
+    if (lane == 0) scales_out[static_cast<size_t>(row) * ngroups + g] = __float2half(scale);
+}
+
 } // namespace
 
 void launch_bf16_to_f16(const __nv_bfloat16* src, half* dst, int num_elements, cudaStream_t stream) {
@@ -2293,6 +2331,45 @@ void launch_exl3_dequant_out_to_f16(
     }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     HF_CUDA_CHECK(cudaFree(tmp_f32));
+}
+
+// Build a drafter-only group-64 symmetric INT4 copy of an EXL3 mul1 linear (e.g. lm_head 6-bit)
+// using caller-provided scratch (tmp_f32: chunk_rows*K*4 B, tmp_f16: chunk_rows*K*2 B).
+// Output layout: packed [N, K/2] uint8 (even element low nibble) + scales [N, K/64] fp16.
+void launch_build_draft_lm_head_int4(
+    const uint16_t* trellis,
+    const half* svh,
+    int K, int N, int bits,
+    uint8_t* out_packed,
+    half* out_scales,
+    float* tmp_f32,
+    half* tmp_f16,
+    int chunk_rows,
+    cudaStream_t stream)
+{
+    if (K <= 0 || N <= 0 || (K & 127) != 0 || (N & 127) != 0 || bits < 1 || bits > 8 ||
+        (K % 64) != 0 || trellis == nullptr || svh == nullptr ||
+        out_packed == nullptr || out_scales == nullptr || tmp_f32 == nullptr || tmp_f16 == nullptr) {
+        throw std::runtime_error("launch_build_draft_lm_head_int4: invalid args");
+    }
+    if (chunk_rows < 128) chunk_rows = 128;
+    chunk_rows = (chunk_rows >> 7) << 7; // multiple of 128 (WHT block size)
+    const int ngroups = K / 64;
+    for (int off = 0; off < N; off += chunk_rows) {
+        const int cur = std::min(chunk_rows, N - off); // multiple of 128 (N and chunk_rows are)
+        exl3_unpack_tiles_f32_kernel<<<dim3(cur >> 4, K >> 4), 32, 0, stream>>>(
+            trellis, tmp_f32, K, N, off >> 4, bits);
+        const int n_warps = K * (cur >> 7);
+        exl3_wht128_n_svh_to_f16_kernel<<<(n_warps + 7) / 8, 256, 0, stream>>>(
+            tmp_f32, svh + off, tmp_f16, K, cur);
+        const int units = cur * ngroups; // warps (one per row-group)
+        const int blocks = (units + 7) / 8;
+        quantize_draft_lm_head_int4_kernel<<<blocks, 256, 0, stream>>>(
+            tmp_f16, cur, K,
+            out_packed + static_cast<size_t>(off) * (K / 2),
+            out_scales + static_cast<size_t>(off) * ngroups);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 void launch_exl3_embed_dequant_bf16(

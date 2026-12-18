@@ -141,6 +141,9 @@ struct Qwen4ModelWeights {
     GatedResidualWeights final_mixer;
     Exl3Linear lm_head; // 2048 -> 248320 (6 bpw)
     MTPWeights mtp;
+    // Optional drafter-only 4-bit lm_head copy (built by engine init; nullptr -> use exact 6-bit head).
+    const uint8_t* draft_lm_head_packed = nullptr;
+    const half* draft_lm_head_scales = nullptr;
     size_t total_gpu_weight_bytes = 0;
     size_t total_lora_bytes = 0;
     int lora_rank = 0;

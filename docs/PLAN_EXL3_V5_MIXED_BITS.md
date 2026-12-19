@@ -270,3 +270,12 @@ ctest --test-dir /home/flamebox/llm/source/nefon-r9700/nefon/build-hip-r9700 --o
   - CUDA/HIP Graph 捕获：启动日志显示 MTP draft sparse=0/1 两个图均捕获成功，多次解码 replay 无错误。
 - `ctest -LE model`：新增测试及原有 GPU/CPU 测试通过；`server_helpers` 中 1 项多模态默认值断言与 `kvarn_kv` 在本分支基线环境下同样失败（与本次 EXL3 改动无关，涉及 `serve_cli.hpp` / kvarn 既有代码）。
 - 交叉后端：`build-cuda-check`（CUDA 13.3 / sm_86）成功编译 `nefon_core` 及两个新增测试对象；顺带补上 CUDA 侧 `dot2_f16_acc` fallback，并把 CUDA 回退 prefill 的 `TILE_M` 限制到 160 以符合 48 KiB 静态 shared memory 上限（HIP 仍支持 192/256）。
+
+### 10.4 3/5-bit verify/decode 路径优化（后续提交）
+- 新增 `KbitLaneMeta<K_BITS>`：由于单 lane 的 8 个权重窗口跨度仅 `7*K_BITS + 16 ≤ 51` bit，全部状态可从 3 个连续（含 tile 回绕）的 uint32 字提取；构造时一次算好 3 个字索引和起始 bit 偏移。
+- 新增 `dq8_mul1_kbit_reg_mma_a`：每 tile 仅 3 次 `__ldg`（原通用路径每 lane 最多 12–16 次 `__ldg` + 多次 `% N_WORDS`），状态提取使用 `__funnelshift_r` + 3 路选择，再走 `decode_mul1_2`。
+- 4-bit/6-bit 路径保持不变；3/5-bit 已通过 `exl3_kbit_parity` 与 `exl3_kbit_moe_parity` 全部用例。
+- 优化后同条件无 MTP 基准（旧全 4-bit 模型 vs 新混合位宽模型）：
+  - decode：短 117.2→116.8 tok/s、1.5K 114.5→114.9 tok/s、9.3K 105.0→105.1 tok/s（基本持平）；
+  - prefill：1.5K 6,194→6,173 tok/s、9.3K 5,936→5,928 tok/s（约 -0.1%~-0.3%）；
+  - 原先约 -1%～-2.5% 的 3/5-bit 通用解码退化基本收回。

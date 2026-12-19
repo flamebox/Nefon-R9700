@@ -157,10 +157,68 @@ __device__ __forceinline__ uint32_t exl3_kbit_state(
     return __funnelshift_r(b, a, s0) & 0xFFFFu;
 }
 
+// Lane metadata for fast 3/5-bit tile decode. A lane's 8 weights span at most
+// 7*K_BITS + 16 <= 51 bits, so all states are extractable from 3 consecutive
+// cyclic uint32 words (vs. up to 16 scattered __ldg calls in the generic path).
+template <int K_BITS>
+struct KbitLaneMeta {
+    static constexpr int N_WORDS = 8 * K_BITS;
+    uint32_t i0, i1, i2, r0;
+    __device__ __forceinline__ explicit KbitLaneMeta(int lane_id) {
+        constexpr int TOTAL_BITS = 256 * K_BITS;
+        const int b0 = lane_id * 8 * K_BITS + K_BITS - 16 + TOTAL_BITS;
+        const int base = (b0 >> 5) % N_WORDS;
+        const int base1 = (base + 1 >= N_WORDS) ? (base + 1 - N_WORDS) : (base + 1);
+        const int base2 = (base + 2 >= N_WORDS) ? (base + 2 - N_WORDS) : (base + 2);
+        i0 = static_cast<uint32_t>(base);
+        i1 = static_cast<uint32_t>(base1);
+        i2 = static_cast<uint32_t>(base2);
+        r0 = static_cast<uint32_t>(b0 & 31);
+    }
+    KbitLaneMeta() = default;
+};
+
+__device__ __forceinline__ uint32_t kbit_pick3(uint32_t w0, uint32_t w1, uint32_t w2, int rel) {
+    const uint32_t lo = (rel == 0) ? w0 : w1;
+    return (rel == 2) ? w2 : lo;
+}
+
+// Fast 3/5-bit EXL3 mul1 tile decode from 3 precomputed lane words.
+// `tile_ptr` must point at the base of one 16x16 trellis tile (8*K_BITS u32).
+template <int K_BITS>
+__device__ __forceinline__ void dq8_mul1_kbit_reg_mma_a(
+    const uint32_t* __restrict__ tile_ptr,
+    const KbitLaneMeta<K_BITS>& m,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    const uint32_t v0 = __ldg(tile_ptr + m.i0);
+    const uint32_t v1 = __ldg(tile_ptr + m.i1);
+    const uint32_t v2 = __ldg(tile_ptr + m.i2);
+    uint32_t w[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int q = static_cast<int>(m.r0) + j * K_BITS;
+        const int rel0 = q >> 5;
+        const int rel1 = (q + 15) >> 5;
+        const int s0 = ((rel1 + 1) << 5) - (q + 16);
+        const uint32_t hi = kbit_pick3(v0, v1, v2, rel0);
+        const uint32_t lo = kbit_pick3(v0, v1, v2, rel1);
+        w[j] = __funnelshift_r(lo, hi, s0) & 0xFFFFu;
+    }
+    half2 f00 = decode_mul1_2(w[0], w[1]);
+    half2 f01 = decode_mul1_2(w[2], w[3]);
+    half2 f10 = decode_mul1_2(w[4], w[5]);
+    half2 f11 = decode_mul1_2(w[6], w[7]);
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
 // Generic k-bit EXL3 mul1 tile decode -> Ampere m16n8k16 Operand-A fragment.
 // 4-bit and 6-bit dispatch to the existing hand-tuned paths (zero-overhead
-// compile-time equivalence); 3/5/7/8-bit (and any other integer bitrate in
-// 2..8) use the generic state extraction + decode_mul1_2.
+// compile-time equivalence); 3/5-bit use the 3-word lane metadata fast path;
+// other integer bitrates fall back to the scalar state extraction.
 template <int K_BITS>
 __device__ __forceinline__ void dq8_mul1_kbit_ldg_mma_a(
     const uint32_t* __restrict__ tile_ptr,
@@ -172,6 +230,9 @@ __device__ __forceinline__ void dq8_mul1_kbit_ldg_mma_a(
     } else if constexpr (K_BITS == 6) {
         Dq6LaneMeta m6(lane_id);
         dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
+    } else if constexpr (K_BITS == 3 || K_BITS == 5) {
+        const KbitLaneMeta<K_BITS> m(lane_id);
+        dq8_mul1_kbit_reg_mma_a<K_BITS>(tile_ptr, m, a0, a1, a2, a3);
     } else {
         const int t0 = lane_id * 8;
         const uint32_t w0 = exl3_kbit_state<K_BITS>(tile_ptr, t0 + 0);

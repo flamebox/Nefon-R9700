@@ -1263,7 +1263,8 @@ void qsa_diag_filter_unexact_sel_kernel(
     const int max_b = (d_lazy_max_blk != nullptr) ? *d_lazy_max_blk : 0;
     if (max_b <= 0 || d_exact_blk_mask == nullptr) return;
     const int tid = threadIdx.x;
-    const int n_sel = sel_counts[m];
+    const int n_sel = min(max(sel_counts[m], 0), 512);
+    if (tid == 0) sel_counts[m] = n_sel;
     if (n_sel <= 0) return;
 
     __shared__ int32_t s_in[512];
@@ -1763,7 +1764,7 @@ void qsa_gqa_int8_attend_gate_kernel(
             if (!is_bb || tok <= past_len + fork_d || tok >= past_len + branch_b) attend_token_warp(kv_base + tok);
         }
     } else {
-        const int n_sel = sel_cnts[m];
+        const int n_sel = min(max(sel_cnts[m], 0), 512);
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         for (int i = warp; i < n_sel; i += 8) {
             const int bstart = blks[i] * 4;
@@ -2002,7 +2003,7 @@ void qsa_gqa8_splitkv_attend_kernel(
             process_tile4(vt(b), vt(b + 1), vt(b + 2), vt(b + 3));
         }
     } else {
-        const int n_sel = sel_cnts[m];
+        const int n_sel = min(max(sel_cnts[m], 0), 512);
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         for (int i = split; i < n_sel; i += S_SPLITS) {
             const int b = blks[i] * 4;
@@ -2475,11 +2476,11 @@ void qsa_build_union8_kernel(
 
     auto insert_blk = [&](uint32_t blk, uint32_t qbit) {
         uint32_t slot = (blk * 2654435761u) & HT_MASK;
-        while (true) {
+        for (uint32_t probe = 0; probe < HT_SIZE; ++probe) {
             uint32_t prev = atomicCAS(&s_ht_key[slot], EMPTY, blk);
             if (prev == EMPTY || prev == blk) {
                 atomicOr(&s_ht_mask[slot >> 2], qbit << ((slot & 3u) * 8u));
-                break;
+                return;
             }
             slot = (slot + 1u) & HT_MASK;
         }
@@ -2488,7 +2489,7 @@ void qsa_build_union8_kernel(
     const int m = m_base + warp;
     if (m < M) {
         const uint32_t qbit = 1u << warp;
-        const int n_sel = sel_cnts[m];
+        const int n_sel = min(max(sel_cnts[m], 0), 512);
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         for (int i = lane; i < n_sel; i += 32) {
             insert_blk(static_cast<uint32_t>(blks[i]), qbit);
@@ -2660,7 +2661,7 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
     const size_t g_off = static_cast<size_t>(grp_idx) * QSA_UNION8_STRIDE;
     const int32_t* u_blks = union_blks + g_off;
     const uint8_t* u_msks = union_masks + g_off;
-    const int u_cnt = union_cnts[grp_idx];
+    const int u_cnt = min(max(union_cnts[grp_idx], 0), QSA_UNION8_STRIDE);
 
     for (int bi = 0; bi < u_cnt; bi += 4) {
         if (tid < 4) {
@@ -3190,7 +3191,7 @@ void qsa_gqa8_int8_attend_prefill_kernel(
             process_tile(n_valid, base + warp * 4);
         }
     } else {
-        const int n_sel = sel_cnts[m];
+        const int n_sel = min(max(sel_cnts[m], 0), 512);
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         const int tail_start = ((abs_pos + 1) >> 2) * 4;
         const int tail_cnt = abs_pos + 1 - tail_start;
@@ -4738,7 +4739,7 @@ void qsa_gqa8_splitkv_kvarn_attend_kernel(
             }
         }
     } else {
-        const int n_sel = sel_cnts[m];
+        const int n_sel = min(max(sel_cnts[m], 0), 512);
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         for (int i = split; i < n_sel; i += S_SPLITS) {
             const int b = blks[i] * 4;
@@ -4836,7 +4837,7 @@ void qsa_gqa8_prefill_kvarn_attend_kernel(
                 k_sink, v_sink, k_tail, v_tail, kvarn_tiles, max_l, sum_e, acc);
         }
     } else {
-        const int n_sel = sel_cnts[m];
+        const int n_sel = min(max(sel_cnts[m], 0), 512);
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         for (int i = 0; i < n_sel; ++i) {
             const int b = blks[i] * 4;
@@ -4919,7 +4920,9 @@ void qsa_build_union_qg_kernel(
     int32_t* __restrict__ union_cnts,        // [n_groups]
     int past_len, int M, int query_stride
 ) {
-    constexpr uint32_t HT_SIZE = 4096u;
+    // QG=8 can insert up to 8*512 + 8 = 4104 unique blocks -> needs 8192 slots;
+    // QG<=4 needs at most 2056 and keeps the smaller 4096-slot table (lower LDS).
+    constexpr uint32_t HT_SIZE = (QG > 4) ? 8192u : 4096u;
     constexpr uint32_t HT_MASK = HT_SIZE - 1u;
     constexpr uint32_t EMPTY   = 0xFFFFFFFFu;
     constexpr int STRIDE = QG * 512 + 8;
@@ -4939,11 +4942,11 @@ void qsa_build_union_qg_kernel(
 
     auto insert_blk = [&](uint32_t blk, uint32_t qbit) {
         uint32_t slot = (blk * 2654435761u) & HT_MASK;
-        while (true) {
+        for (uint32_t probe = 0; probe < HT_SIZE; ++probe) {
             uint32_t prev = atomicCAS(&s_ht_key[slot], EMPTY, blk);
             if (prev == EMPTY || prev == blk) {
                 atomicOr(&s_ht_mask[slot >> 2], qbit << ((slot & 3u) * 8u));
-                break;
+                return;
             }
             slot = (slot + 1u) & HT_MASK;
         }
@@ -4953,7 +4956,7 @@ void qsa_build_union_qg_kernel(
         const int m = g * QG + qi;
         if (m >= M) continue;
         const uint32_t qbit = 1u << qi;
-        const int n_sel = sel_cnts[m];
+        const int n_sel = min(max(sel_cnts[m], 0), 512);
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         for (int i = lane; i < n_sel; i += 32) insert_blk(static_cast<uint32_t>(blks[i]), qbit);
         if (lane == 0) {
@@ -5258,7 +5261,7 @@ void qsa_gqa8_prefill_kvarn_wmma_mq_kernel(
             process_tile(n_valid, base, false, 0);
         }
     } else {
-        const int n_union = union_cnts[g];
+        const int n_union = min(max(union_cnts[g], 0), STRIDE);
         const int32_t* u_blks = union_blks + static_cast<size_t>(g) * STRIDE;
         const uint8_t* u_msk  = union_masks + static_cast<size_t>(g) * STRIDE;
         for (int b_base = 0; b_base < n_union; b_base += 8) {
@@ -5660,7 +5663,7 @@ void qsa_gqa8_prefill_kvarn_wmma_mq2_kernel(
             process_tile(n_valid, base, false, 0);
         }
     } else {
-        const int n_union = union_cnts[g];
+        const int n_union = min(max(union_cnts[g], 0), STRIDE);
         const int32_t* u_blks = union_blks + static_cast<size_t>(g) * STRIDE;
         const uint8_t* u_msk  = union_masks + static_cast<size_t>(g) * STRIDE;
         for (int b_base = 0; b_base < n_union; b_base += 8) {
@@ -6031,7 +6034,7 @@ void qsa_gqa8_prefill_kvarn_wmma_kernel(
             process_tile(n_valid, base + warp * 4);
         }
     } else {
-        const int n_sel = sel_cnts[m];
+        const int n_sel = min(max(sel_cnts[m], 0), 512);
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         for (int b_base = 0; b_base < n_sel; b_base += 8) {
             const int b_cnt = min(8, n_sel - b_base);

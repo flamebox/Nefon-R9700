@@ -121,6 +121,23 @@ Prefill sweep（冷前缀缓存）：
 
 ## 具体改了什么
 
+### EXL3-v5 混合位宽 MoE 适配（v3 Super4 新模型）
+
+新模型 `Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3-Super4-4.08bpw` 改为 EXL3-v5 量化，routed MoE 专家的 trellis 位宽不再固定为 4-bit，而是按层变化：
+
+- `layers 0–3、36–39`：gate/up 4-bit，down **5-bit**
+- `layers 12–15`：gate/up **3-bit**，down 4-bit
+- 其余层：gate/up/down 4-bit；`mtp.layers.0` 为 4-bit
+- shared expert / 稠密线性层 / `lm_head` 仍为 6-bit；`mtp.fc_hidden` / `mtp.fc_embedding` 为 5-bit trellis（走已有 dense `rare_bits` 反量化路径）
+
+适配工作：
+
+- **加载器**：`load_moe_block` 从每个投影的 trellis shape `[K/16, N/16, 16*bits]` 自动推导位宽，校验同层 256 个专家 shape 一致、gate/up 位宽一致，按 `65536 * bits` u16 步长分配和一次性批量加载；4-bit 旧模型保持原有默认路径。
+- **模板分发**：`MoEWeights` 携带每投影位宽和步长；M=1 shared-first / zero-smem-splitk、CUDA 双流 M=1、M=2..8 verify、gfx12 grouped prefill 以及 fallback/诊断路径都按 `K_BITS` 模板分发；4-bit 分支通过 `if constexpr` 保留原预取、`dot2` 和 WMMA 实现。
+- **3/5-bit 解码优化**：新增 `KbitLaneMeta<K_BITS>`，单 lane 的 8 个状态从 3 个连续 uint32 字提取（每 tile 3 次 `__ldg`，替代通用路径每 lane 最多 12–16 次），把混合位宽相对旧 4-bit 模型的 decode/prefill 退化收回到约 1% 以内。
+- **稳定性防护**：QSA 稀疏块 union 的 hash 探测加容量上限、`QG=8` hash 表扩到 8192 槽，并对稀疏 `sel_cnts` / `union_cnts` 做范围钳制，避免异常计数导致 GPU 死循环。
+- **测试**：新增 `test_exl3_kbit_parity`（3/4/5/6-bit trellis 逐位解码 parity）和 `test_exl3_kbit_moe_parity`（`(3,4)/(4,4)/(4,5)` MoE 位宽组合下 M=1 decode、M=2 verify、prefill M=1/M=37 交叉一致性）。
+
 ### QSA prefill
 
 - 新增 `qsa_gqa8_prefill_kvarn_wmma_mq2_kernel`：把两个相邻 query 的 8 个 GQA head 打包进 WMMA 的 16 个 N 列，score 和 output 的 WMMA 指令数减半；默认 QG=4，也支持 QG=8 / QG=2。
@@ -133,7 +150,7 @@ Prefill sweep（冷前缀缓存）：
 - up 投影和 SwiGLU × down_suh × WHT128 融进同一个 epilogue，去掉 `up_proj_f32` 的写回和重读。
 - M > 3072 时自动用 `TILE_M=160`，减少 M=4096 时专家拆任务导致的 4-bit 权重重复读；`s_w` 改成单缓冲，让 160 tile 还能保持 3 个 block 的占用。
 - 加了一个 MoE prefill 合成数据 parity 测试，NG=2 和融合路径与旧路径 bit-exact。
-- 支持 EXL3-v5 混合位宽 routed MoE（按层 3/4/5-bit，`MoEWeights` 携带每投影位宽与步长；decode/verify/prefill 内核按 K_BITS 模板分发，4-bit 热路径保持 `if constexpr` 原实现）；新增 3/4/5/6-bit trellis 解码与合成 MoE 路径 parity 测试。
+- 支持 EXL3-v5 混合位宽 routed MoE（详见上方“EXL3-v5 混合位宽 MoE 适配”）。
 
 ### GDN prefill
 

@@ -167,6 +167,8 @@ if(BUILD_TESTING)
         set_source_files_properties(
             tests/test_prefix_ring_cache.cu tests/test_photon_prefix_capture.cu
             tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
+            tests/test_exl3_kbit_parity.cu
+            tests/test_exl3_kbit_moe_parity.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -221,6 +223,18 @@ if(BUILD_TESTING)
     target_link_libraries(test_prefix_ring_cache PRIVATE nefon_core)
     add_test(NAME prefix_ring_cache COMMAND test_prefix_ring_cache)
     set_tests_properties(prefix_ring_cache PROPERTIES LABELS "gpu")
+
+    # EXL3-v5 mixed-bits k-bit trellis tile decode parity (3/4/5/6-bit).
+    add_executable(test_exl3_kbit_parity tests/test_exl3_kbit_parity.cu)
+    target_link_libraries(test_exl3_kbit_parity PRIVATE nefon_core)
+    add_test(NAME exl3_kbit_parity COMMAND test_exl3_kbit_parity)
+    set_tests_properties(exl3_kbit_parity PROPERTIES LABELS "gpu")
+
+    # Synthetic mixed-bits MoE decode/verify/prefill kernel parity.
+    add_executable(test_exl3_kbit_moe_parity tests/test_exl3_kbit_moe_parity.cu)
+    target_link_libraries(test_exl3_kbit_moe_parity PRIVATE nefon_core)
+    add_test(NAME exl3_kbit_moe_parity COMMAND test_exl3_kbit_moe_parity)
+    set_tests_properties(exl3_kbit_moe_parity PROPERTIES LABELS "gpu")
 
     # Fused-path parity for PR #20 (HC single-pass, multi-WHT, GDN prefill, MTP norm+WHT).
     add_executable(test_hip_fused_parity tests/test_hip_fused_parity.cu)

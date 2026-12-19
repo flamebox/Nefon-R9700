@@ -108,11 +108,23 @@ struct MoEWeights {
     const uint16_t* up_trellis = nullptr;     // [256, 128, 32, 64]
     const half* up_suh = nullptr;             // [256, 2048]
     const half* up_svh = nullptr;             // [256, 512]
-    const uint16_t* down_trellis = nullptr;   // [256, 32, 128, 64]
+    const uint16_t* down_trellis = nullptr;   // [256, 32, 128, 16 * down_bits]
     const half* down_suh = nullptr;           // [256, 512]
     const half* down_svh = nullptr;           // [256, 2048]
 
-    static constexpr size_t EXPERT_TRELLIS_U16_STRIDE = 128ULL * 32ULL * 64ULL; // 262,144 u16
+    // EXL3-v5 per-layer mixed bitrates (same within a layer/projection; gate == up always).
+    // Strides are in uint16 elements: 65536 * bits (262,144 u16 for 4-bit).
+    int8_t   gate_bits = 4;
+    int8_t   up_bits   = 4;
+    int8_t   down_bits = 4;
+    uint32_t gate_stride_u16 = static_cast<uint32_t>(EXPERT_TRELLIS_U16_STRIDE);
+    uint32_t up_stride_u16   = static_cast<uint32_t>(EXPERT_TRELLIS_U16_STRIDE);
+    uint32_t down_stride_u16 = static_cast<uint32_t>(EXPERT_TRELLIS_U16_STRIDE);
+
+    static constexpr size_t EXPERT_TRELLIS_U16_STRIDE = 128ULL * 32ULL * 64ULL; // 262,144 u16 (4-bit)
+    static constexpr size_t expert_trellis_u16_stride(int bits) {
+        return static_cast<size_t>(65536) * static_cast<size_t>(bits);
+    }
 };
 
 struct LayerWeights {

@@ -120,6 +120,7 @@ decode 路径没有改。短/中/4.8K 三个 greedy prompt 优化前后输出逐
 - up 投影和 SwiGLU × down_suh × WHT128 融进同一个 epilogue，去掉 `up_proj_f32` 的写回和重读。
 - M > 3072 时自动用 `TILE_M=160`，减少 M=4096 时专家拆任务导致的 4-bit 权重重复读；`s_w` 改成单缓冲，让 160 tile 还能保持 3 个 block 的占用。
 - 加了一个 MoE prefill 合成数据 parity 测试，NG=2 和融合路径与旧路径 bit-exact。
+- 支持 EXL3-v5 混合位宽 routed MoE（按层 3/4/5-bit，`MoEWeights` 携带每投影位宽与步长；decode/verify/prefill 内核按 K_BITS 模板分发，4-bit 热路径保持 `if constexpr` 原实现）；新增 3/4/5/6-bit trellis 解码与合成 MoE 路径 parity 测试。
 
 ### GDN prefill
 

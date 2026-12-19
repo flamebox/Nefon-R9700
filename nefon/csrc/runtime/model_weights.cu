@@ -196,49 +196,93 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
                                        ModelConfig::SHARED_INTERMEDIATE, ModelConfig::HIDDEN_SIZE, stream);
 
     constexpr int E = ModelConfig::NUM_EXPERTS;
-    constexpr size_t TS = MoEWeights::EXPERT_TRELLIS_U16_STRIDE; // 262,144 u16 = 512 KiB
     constexpr size_t H  = ModelConfig::HIDDEN_SIZE;              // 2048
     constexpr size_t I  = ModelConfig::MOE_INTERMEDIATE;         // 512
 
-    uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.gate.trellis");
+    // EXL3-v5 mixed bitrates: infer each projection's bit width from its trellis shape
+    // [K/16, N/16, 16 * bits] and validate every expert in this layer agrees.
+    auto infer_proj_bits = [&](const char* proj, int64_t k_tiles, int64_t n_tiles) -> int {
+        const std::string key0 = prefix + ".experts.0." + proj + ".trellis";
+        const auto& info0 = loader.get_info(key0);
+        if (info0.shape.size() != 3 || info0.shape[0] != k_tiles || info0.shape[1] != n_tiles ||
+            info0.shape[2] <= 0 || (info0.shape[2] % 16) != 0) {
+            throw std::runtime_error("Unexpected EXL3 MoE trellis shape for " + key0);
+        }
+        const int bits = static_cast<int>(info0.shape[2] / 16);
+        if (bits < 2 || bits > 8) {
+            throw std::runtime_error("Unsupported EXL3 MoE trellis bit width for " + key0 +
+                                     ": " + std::to_string(bits));
+        }
+        for (int e = 1; e < E; ++e) {
+            const std::string key = prefix + ".experts." + std::to_string(e) + "." + proj + ".trellis";
+            const auto& info = loader.get_info(key);
+            if (info.shape != info0.shape) {
+                throw std::runtime_error("Mixed EXL3 bitrates inside one MoE layer are unsupported: " +
+                                         key + " shape diverges from " + key0);
+            }
+        }
+        return bits;
+    };
+
+    const int gate_bits = infer_proj_bits("gate_proj", H / 16, I / 16);
+    const int up_bits   = infer_proj_bits("up_proj",   H / 16, I / 16);
+    const int down_bits = infer_proj_bits("down_proj", I / 16, H / 16);
+    if (gate_bits != up_bits) {
+        throw std::runtime_error("EXL3 MoE gate/up bitrate mismatch in " + prefix +
+                                 ": gate=" + std::to_string(gate_bits) +
+                                 " up=" + std::to_string(up_bits));
+    }
+
+    const size_t gate_stride = MoEWeights::expert_trellis_u16_stride(gate_bits);
+    const size_t up_stride   = MoEWeights::expert_trellis_u16_stride(up_bits);
+    const size_t down_stride = MoEWeights::expert_trellis_u16_stride(down_bits);
+
+    uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * gate_stride, "moe.gate.trellis");
     half* g_su     = arena.alloc_typed<half>(E * H, "moe.gate.suh");
     half* g_sv     = arena.alloc_typed<half>(E * I, "moe.gate.svh");
 
-    uint16_t* u_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.up.trellis");
+    uint16_t* u_tr = arena.alloc_typed<uint16_t>(E * up_stride, "moe.up.trellis");
     half* u_su     = arena.alloc_typed<half>(E * H, "moe.up.suh");
     half* u_sv     = arena.alloc_typed<half>(E * I, "moe.up.svh");
 
-    uint16_t* d_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.down.trellis");
+    uint16_t* d_tr = arena.alloc_typed<uint16_t>(E * down_stride, "moe.down.trellis");
     half* d_su     = arena.alloc_typed<half>(E * I, "moe.down.suh");
     half* d_sv     = arena.alloc_typed<half>(E * H, "moe.down.svh");
 
     // Batch-copy contiguous host buffer -> single GPU memcpy per tensor family (zero repacking, fast load!)
-    std::vector<uint16_t> h_tr(E * TS);
-    std::vector<half> h_h(E * H);
-    std::vector<half> h_i(E * I);
-
-    auto load_family = [&](const char* proj, uint16_t* d_t, half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
+    auto load_family = [&](const char* proj, uint16_t* d_t, size_t tr_stride_u16,
+                           half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
+        std::vector<uint16_t> h_tr(E * tr_stride_u16);
         std::vector<half> hb1(E * s1_dim);
         std::vector<half> hb2(E * s2_dim);
         for (int e = 0; e < E; ++e) {
             std::string ep = prefix + ".experts." + std::to_string(e) + "." + proj;
-            loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * TS, TS * 2);
+            loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * tr_stride_u16, tr_stride_u16 * 2);
             loader.copy_to_host(ep + ".suh", hb1.data() + static_cast<size_t>(e) * s1_dim, s1_dim * 2);
             loader.copy_to_host(ep + ".svh", hb2.data() + static_cast<size_t>(e) * s2_dim, s2_dim * 2);
         }
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * TS * 2, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * tr_stride_u16 * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_s1, hb1.data(), E * s1_dim * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_s2, hb2.data(), E * s2_dim * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     };
 
-    load_family("gate_proj", g_tr, g_su, g_sv, H, I);
-    load_family("up_proj",   u_tr, u_su, u_sv, H, I);
-    load_family("down_proj", d_tr, d_su, d_sv, I, H);
+    load_family("gate_proj", g_tr, gate_stride, g_su, g_sv, H, I);
+    load_family("up_proj",   u_tr, up_stride,   u_su, u_sv, H, I);
+    load_family("down_proj", d_tr, down_stride, d_su, d_sv, I, H);
 
     moe.gate_trellis = g_tr; moe.gate_suh = g_su; moe.gate_svh = g_sv;
     moe.up_trellis   = u_tr; moe.up_suh   = u_su; moe.up_svh   = u_sv;
     moe.down_trellis = d_tr; moe.down_suh = d_su; moe.down_svh = d_sv;
+    moe.gate_bits = static_cast<int8_t>(gate_bits);
+    moe.up_bits   = static_cast<int8_t>(up_bits);
+    moe.down_bits = static_cast<int8_t>(down_bits);
+    moe.gate_stride_u16 = static_cast<uint32_t>(gate_stride);
+    moe.up_stride_u16   = static_cast<uint32_t>(up_stride);
+    moe.down_stride_u16 = static_cast<uint32_t>(down_stride);
+
+    std::fprintf(stderr, "[MoE] %s gate/up=%d-bit down=%d-bit (stride u16 %zu/%zu/%zu)\n",
+                 prefix.c_str(), gate_bits, down_bits, gate_stride, up_stride, down_stride);
 }
 
 void load_qsa_block(const SafetensorsLoader& loader, StaticGpuArena& arena,

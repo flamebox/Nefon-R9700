@@ -131,6 +131,68 @@ __device__ __forceinline__ void dq8_mul1_6bit_vara_mma_a(
     a3 = *reinterpret_cast<const uint32_t*>(&f11);
 }
 
+// Number of uint32 words in one 16x16 EXL3 trellis tile for `K_BITS` bits/weight.
+template <int K_BITS>
+__host__ __device__ constexpr int exl3_tile_u32() { return 8 * K_BITS; }
+
+// Extract the 16-bit tail-biting trellis state for weight `t` (0..255) from one
+// 16x16 tile packed as 16*K_BITS int16 / 8*K_BITS uint32 words. Matches the
+// scalar reference in inkling2_exl3.cu (dq1_mul1_anybits) bit-for-bit for all
+// integer bitrates (validated for 3/4/5/6-bit in test_exl3_kbit_parity).
+template <int K_BITS>
+__device__ __forceinline__ uint32_t exl3_kbit_state(
+    const uint32_t* __restrict__ tile_ptr, int t
+) {
+    constexpr int TOTAL_BITS = 256 * K_BITS;
+    constexpr int N_WORDS    = 8 * K_BITS;
+    const int b0 = t * K_BITS + K_BITS - 16 + TOTAL_BITS;
+    const int b1 = b0 + 16;
+    const int i0 = b0 >> 5;
+    const int i1 = (b1 - 1) >> 5;
+    const int s0 = ((i1 + 1) << 5) - b1;
+    const int i0m = i0 % N_WORDS;
+    const int i1m = i1 % N_WORDS;
+    const uint32_t a = __ldg(tile_ptr + i0m);
+    const uint32_t b = (i1m == i0m) ? a : __ldg(tile_ptr + i1m);
+    return __funnelshift_r(b, a, s0) & 0xFFFFu;
+}
+
+// Generic k-bit EXL3 mul1 tile decode -> Ampere m16n8k16 Operand-A fragment.
+// 4-bit and 6-bit dispatch to the existing hand-tuned paths (zero-overhead
+// compile-time equivalence); 3/5/7/8-bit (and any other integer bitrate in
+// 2..8) use the generic state extraction + decode_mul1_2.
+template <int K_BITS>
+__device__ __forceinline__ void dq8_mul1_kbit_ldg_mma_a(
+    const uint32_t* __restrict__ tile_ptr,
+    int lane_id,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    if constexpr (K_BITS == 4) {
+        dq8_mul1_4bit_reg_mma_a(__ldg(tile_ptr + lane_id), lane_id, a0, a1, a2, a3);
+    } else if constexpr (K_BITS == 6) {
+        Dq6LaneMeta m6(lane_id);
+        dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
+    } else {
+        const int t0 = lane_id * 8;
+        const uint32_t w0 = exl3_kbit_state<K_BITS>(tile_ptr, t0 + 0);
+        const uint32_t w1 = exl3_kbit_state<K_BITS>(tile_ptr, t0 + 1);
+        const uint32_t w2 = exl3_kbit_state<K_BITS>(tile_ptr, t0 + 2);
+        const uint32_t w3 = exl3_kbit_state<K_BITS>(tile_ptr, t0 + 3);
+        const uint32_t w4 = exl3_kbit_state<K_BITS>(tile_ptr, t0 + 4);
+        const uint32_t w5 = exl3_kbit_state<K_BITS>(tile_ptr, t0 + 5);
+        const uint32_t w6 = exl3_kbit_state<K_BITS>(tile_ptr, t0 + 6);
+        const uint32_t w7 = exl3_kbit_state<K_BITS>(tile_ptr, t0 + 7);
+        half2 f00 = decode_mul1_2(w0, w1);
+        half2 f01 = decode_mul1_2(w2, w3);
+        half2 f10 = decode_mul1_2(w4, w5);
+        half2 f11 = decode_mul1_2(w6, w7);
+        a0 = *reinterpret_cast<const uint32_t*>(&f00);
+        a1 = *reinterpret_cast<const uint32_t*>(&f10);
+        a2 = *reinterpret_cast<const uint32_t*>(&f01);
+        a3 = *reinterpret_cast<const uint32_t*>(&f11);
+    }
+}
+
 // Zero-Smem register-shuffle K=6 decode: 48 u32s = 128B (lanes 0..31) + 64B (lanes 0..15)!
 __device__ __forceinline__ void dq8_mul1_6bit_reg_mma_a(
     uint32_t w_lo, // tile_u32[lane_id]
@@ -294,6 +356,15 @@ __device__ __forceinline__ void wht128_warp_f32(float& v0, float& v1, float& v2,
     v2 = h2 * WHT128_RSCALE;
     v3 = h3 * WHT128_RSCALE;
 }
+
+#if !defined(__HIP_PLATFORM_AMD__)
+// CUDA fallback matching the HIP v_dot2_f32_f16 helper (FP16 pair dot -> FP32 accumulate).
+__device__ __forceinline__ float dot2_f16_acc(uint32_t u, uint32_t v, float acc) {
+    const float2 fu = __half22float2(*reinterpret_cast<const half2*>(&u));
+    const float2 fv = __half22float2(*reinterpret_cast<const half2*>(&v));
+    return fmaf(fu.x, fv.x, fmaf(fu.y, fv.y, acc));
+}
+#endif
 
 #if defined(__HIP_PLATFORM_AMD__)
 // Hardware v_dot2_f32_f16 (single-instruction FP16 dot2 -> FP32 accumulate on RDNA2/3/3.5/4).

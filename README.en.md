@@ -2,7 +2,7 @@
 
 This is an improved fork of [catonooka/nefon](https://github.com/catonooka/nefon), aimed at adapting nefon to the **AMD Radeon AI PRO R9700 (gfx1201 / RDNA4, 32 GB)** and optimizing its performance.
 
-Upstream Nefon is a standalone C++20 inference engine (`nefon-serve`) that runs on NVIDIA CUDA and AMD ROCm/HIP. It serves Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw, Qwen3.8-Flash-Next 176B GGUF, Inkling-2-Mini, and other models through OpenAI-compatible and Anthropic-compatible HTTP APIs.
+Upstream Nefon is a standalone C++20 inference engine (`nefon-serve`) that runs on NVIDIA CUDA and AMD ROCm/HIP. It serves Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3-Super4-4.08bpw (EXL3-v5 mixed-bit MoE), Qwen3.8-Flash-Next 176B GGUF, Inkling-2-Mini, and other models through OpenAI-compatible and Anthropic-compatible HTTP APIs.
 
 This is not the official upstream repo. It is a separate fork focused on R9700 adaptation and performance optimization while staying close to upstream: model formats, server APIs, and decode paths are unchanged. Most work is in prefill kernels, PrefixRing snapshots, and the GDN / QSA / MoE / HyperConnections prefill paths.
 
@@ -17,7 +17,9 @@ This is not the official upstream repo. It is a separate fork focused on R9700 a
 - OS: Linux 6.14
 - Software: ROCm 10.1 (`/opt/rocm` points to `core-10.1`), HIP 7.16.26385, AMD clang 24.0.0git
 - CPU / RAM: AMD Ryzen 7 5700X, 62 GB RAM
-- Model: Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw (~30 GB)
+- Model: Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3-Super4-4.08bpw (EXL3-v5 mixed 3/4/5-bit MoE, ~30 GB)
+  - Download: <https://hf-mirror.com/hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3-Super4-4.08bpw>
+  - Local directory name: `hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3-Super4-4.08bpw`
 - Launch flags:
 
 ```bash
@@ -31,6 +33,10 @@ This is not the official upstream repo. It is a separate fork focused on R9700 a
   --default-max-tokens 65536 \
   --cap-max-tokens 131072 \
   --mtp --draft-k 3 \
+  --temperature 0.7 --top-p 0.95 --top-k 20 \
+  --photon ./adapters/photon_qwen4_adapter_v3.hfp \
+  --prefill-profile photon-dsa \
+  --photon-lazy-bursts 0 \
   --host 0.0.0.0 --port 1234
 ```
 
@@ -47,31 +53,42 @@ Test prompt is a random 7702-token prompt with `max_tokens=2`. Prefill time is r
 | QSA stage in 4096 chunk | ~163 ms | ~144 ms | 10 QSA layers |
 | Warm multi-turn cached prefix | — | ~47 ms to restore 7702 tokens | second turn with full history |
 
-### BetterBench results (210 W R9700)
+### BetterBench 0.6.0 results (R9700, new model)
 
-Measured on an **AMD Radeon AI PRO R9700 limited to 210 W** (model `Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw`):
+Measured on an **AMD Radeon AI PRO R9700 (gfx1201, 210 W)** with **BetterBench 0.6.0**, model
+`Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3-Super4-4.08bpw`
+(corpus v1.0, 20 passes/category, temperature 0.7, cold prefix cache, 1,048,576-token context, batch = 1).
 
-| Decode category | tok/s |
-| :--- | ---: |
-| chat | 173.4 |
-| code | 212.5 |
-| file edit | 227.3 |
-| json | 235.0 |
-| math | 225.5 |
-| prose | 153.8 |
-| reasoning | 172.6 |
-| summarization | 201.2 |
-| **Combined** | **199.4** |
+- **Combined decode**: **213.8 t/s** (weighted across 8 categories)
+- **Combined ITL 1% low**: **66.4 t/s**
+- **Combined TTFT p50**: **67 ms**
+- **Prefill @ 64,000 tok**: **8,796 t/s** (median)
 
-| Prefill input length | tok/s |
-| ---: | ---: |
-| 2K | 6,202.5 |
-| 8K | 5,746.6 |
-| 16K | 5,398.7 |
-| 32K | 5,155.9 |
-| 64K | 4,965.7 |
+Decode throughput by category (medians):
 
-The decode path is untouched. Three greedy prompts (short, medium, 4.8K) produce token-identical output before and after. On the 4.8K sparse prompt, upstream already has tiny run-to-run nondeterminism caused by union hash table ordering.
+| Category | TTFT p50 (ms) | Decode (t/s) | ±IQR | CV |
+| :--- | ---: | ---: | ---: | ---: |
+| chat | 69.7 | 205.5 | 60.0 | 18.2% |
+| code | 66.0 | 227.3 | 30.9 | 9.9% |
+| file edit | 72.4 | 264.3 | 23.9 | 7.3% |
+| json | 66.9 | 243.1 | 27.7 | 7.4% |
+| math | 62.1 | 248.4 | 17.8 | 4.9% |
+| prose | 64.1 | 162.1 | 13.4 | 9.7% |
+| reasoning | 66.9 | 174.5 | 23.8 | 13.1% |
+| summarization | 72.5 | 235.5 | 18.9 | 7.1% |
+| **Combined (weighted)** | **67** | **213.8** | — | — |
+
+Prefill sweep (cold prefix cache):
+
+| Target depth | Prompt tokens median | TTFT p50 (ms) | PP median (t/s) | PP 1% low (t/s) | PP 99% high (t/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2K | 1,526 | 263.9 | 5,788.5 | 5,748.2 | 5,812.5 |
+| 8K | 5,904 | 1,051.2 | 5,613.5 | 5,604.5 | 5,640.2 |
+| 16K | 11,812 | 2,219.8 | 5,322.1 | 5,309.7 | 5,331.3 |
+| 32K | 23,560 | 3,952.1 | 5,960.8 | 2,608.6 | 6,002.4 |
+| 64K | 47,026 | 5,351.9 | 8,795.9 | 8,708.0 | 8,987.4 |
+
+Note: 69/160 runs (43%) were stopped at `max_tokens`; on a thinking model those runs measure the thinking phase rather than a complete answer. Percentiles marked † in the raw report had too few samples and should be read as worst-observed values.
 
 ### PHOTON-DSA comparison
 
@@ -108,6 +125,23 @@ Notes:
 
 ## What changed
 
+### EXL3-v5 mixed-bit MoE adaptation (v3 Super4 model)
+
+The new `Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3-Super4-4.08bpw` model uses EXL3-v5 quantization: routed MoE expert trellis bit-widths are no longer fixed at 4-bit and vary by layer:
+
+- `layers 0–3, 36–39`: gate/up 4-bit, down **5-bit**
+- `layers 12–15`: gate/up **3-bit**, down 4-bit
+- Other layers: gate/up/down 4-bit; `mtp.layers.0` is 4-bit
+- Shared expert / dense linears / `lm_head` stay 6-bit; `mtp.fc_hidden` / `mtp.fc_embedding` are 5-bit trellis and use the existing dense `rare_bits` dequant path
+
+Adaptation work:
+
+- **Loader**: `load_moe_block` infers each projection's bit-width from its trellis shape `[K/16, N/16, 16*bits]`, validates that all 256 experts in a layer agree and that gate/up match, allocates with `65536 * bits` u16 stride, and batch-loads once. The old all-4-bit model keeps its default path.
+- **Template dispatch**: `MoEWeights` carries per-projection bits and strides. M=1 shared-first / zero-smem-splitk, CUDA dual-stream M=1, M=2..8 verify, gfx12 grouped prefill, and fallback/diagnostic paths dispatch on `K_BITS`; 4-bit branches keep the original prefetch, `dot2`, and WMMA implementations via `if constexpr`.
+- **3/5-bit decode speedup**: added `KbitLaneMeta<K_BITS>`; all 8 states for a lane are extracted from 3 consecutive uint32 words (3 `__ldg` per tile instead of up to 12–16 in the generic path), bringing mixed-bit decode/prefill regression versus the old 4-bit model down to ~1% or less.
+- **Safety guards**: bounded linear-probe iteration for the QSA sparse block union hash table, expanded the `QG=8` table to 8192 slots, and clamped `sel_cnts` / `union_cnts` to valid ranges to prevent runaway GPU loops from corrupted counts.
+- **Tests**: added `test_exl3_kbit_parity` (bit-exact 3/4/5/6-bit trellis decode parity) and `test_exl3_kbit_moe_parity` (M=1 decode vs M=2 verify vs prefill M=1/M=37 parity for `(3,4)/(4,4)/(4,5)` bit combinations).
+
 ### QSA prefill
 
 - Added `qsa_gqa8_prefill_kvarn_wmma_mq2_kernel`: packs two adjacent queries' 8 GQA heads into the 16 N columns of one WMMA, halving score and output WMMA instructions. Default QG=4; QG=8 and QG=2 are supported too.
@@ -120,6 +154,7 @@ Notes:
 - Fused up projection with SwiGLU × down_suh × WHT128 in one epilogue, removing `up_proj_f32` write and re-read.
 - Automatically uses `TILE_M=160` for M > 3072 to avoid 4-bit expert weight re-reads when a task splits at M=4096. `s_w` is single-buffered so 160-row tiles still keep 3 blocks resident.
 - Added a synthetic-data MoE prefill parity test; NG=2 and fused path are bit-exact against the old path.
+- Supports EXL3-v5 mixed-bit routed MoE (see "EXL3-v5 mixed-bit MoE adaptation" above).
 
 ### GDN prefill
 

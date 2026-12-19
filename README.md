@@ -33,6 +33,10 @@
   --default-max-tokens 65536 \
   --cap-max-tokens 131072 \
   --mtp --draft-k 3 \
+  --temperature 0.7 --top-p 0.95 --top-k 20 \
+  --photon ./adapters/photon_qwen4_adapter_v3.hfp \
+  --prefill-profile photon-dsa \
+  --photon-lazy-bursts 0 \
   --host 0.0.0.0 --port 1234
 ```
 

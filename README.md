@@ -2,7 +2,7 @@
 
 这是一个基于 [catonooka/nefon](https://github.com/catonooka/nefon) 的改进分支，目标是让 nefon 适配 **AMD Radeon AI PRO R9700 (gfx1201 / RDNA4, 32 GB)** 并优化性能。
 
-上游项目 Nefon 是一个纯 C++20 的单文件推理引擎 `nefon-serve`，支持 NVIDIA CUDA 和 AMD ROCm/HIP，能跑 Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw、Qwen3.8-Flash-Next 176B GGUF、Inkling-2-Mini 等模型，并提供 OpenAI / Anthropic 兼容 HTTP 接口。
+上游项目 Nefon 是一个纯 C++20 的单文件推理引擎 `nefon-serve`，支持 NVIDIA CUDA 和 AMD ROCm/HIP，能跑 Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3-Super4-4.08bpw（EXL3-v5 混合位宽 MoE）、Qwen3.8-Flash-Next 176B GGUF、Inkling-2-Mini 等模型，并提供 OpenAI / Anthropic 兼容 HTTP 接口。
 
 本仓库不是官方上游，而是专门面向 R9700 的适配与性能优化分支。模型格式、服务接口、decode 路径保持上游原样，主要改动都集中在 prefill 相关 kernel、PrefixRing 快照和 GDN / QSA / MoE / HyperConnections 上。
 
@@ -17,7 +17,9 @@
 - 系统：Linux 6.14
 - 软件：ROCm 10.1（`/opt/rocm` 指向 `core-10.1`），HIP 7.16.26385，AMD clang 24.0.0git
 - CPU / 内存：AMD Ryzen 7 5700X，62 GB 内存
-- 模型：Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw（约 30 GB）
+- 模型：Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3-Super4-4.08bpw（EXL3-v5 混合 3/4/5-bit MoE，约 30 GB）
+  - 下载：<https://hf-mirror.com/hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3-Super4-4.08bpw>
+  - 本地目录名：`hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3-Super4-4.08bpw`
 - 启动参数：
 
 ```bash
@@ -47,31 +49,42 @@
 | 4096 token chunk 里的 QSA 阶段 | ~163 ms | ~144 ms | 10 层 QSA |
 | 多轮对话缓存命中 | — | 7702 token 前缀恢复约 47 ms | 第二轮带完整历史时 |
 
-### BetterBench 跑分（210 W R9700）
+### BetterBench 0.6.0 跑分（R9700，新模型）
 
-在 **AMD Radeon AI PRO R9700、功耗限制 210 W** 下实测（模型 `Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw`）：
+在 **AMD Radeon AI PRO R9700（gfx1201，210 W）** 下用 **BetterBench 0.6.0** 实测，模型：
+`Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3-Super4-4.08bpw`
+（运行环境：corpus v1.0，20 passes/类别，temperature 0.7，冷前缀缓存，1,048,576 token 上下文，batch = 1）。
 
-| Decode 类别 | tok/s |
-| :--- | ---: |
-| chat | 173.4 |
-| code | 212.5 |
-| file edit | 227.3 |
-| json | 235.0 |
-| math | 225.5 |
-| prose | 153.8 |
-| reasoning | 172.6 |
-| summarization | 201.2 |
-| **综合** | **199.4** |
+- **Combined decode**：**213.8 t/s**（8 类加权）
+- **Combined ITL 1% low**：**66.4 t/s**
+- **Combined TTFT p50**：**67 ms**
+- **Prefill @ 64,000 tok**：**8,796 t/s**（中位数）
 
-| Prefill 输入长度 | tok/s |
-| ---: | ---: |
-| 2K | 6,202.5 |
-| 8K | 5,746.6 |
-| 16K | 5,398.7 |
-| 32K | 5,155.9 |
-| 64K | 4,965.7 |
+Decode throughput by category（中位数）：
 
-decode 路径没有改。短/中/4.8K 三个 greedy prompt 优化前后输出逐 token 一致；4.8K 长 prompt 的 sparse 路径在上游本来就会因为 union hash 表顺序有轻微非确定性。
+| 类别 | TTFT p50 (ms) | Decode (t/s) | ±IQR | CV |
+| :--- | ---: | ---: | ---: | ---: |
+| chat | 69.7 | 205.5 | 60.0 | 18.2% |
+| code | 66.0 | 227.3 | 30.9 | 9.9% |
+| file edit | 72.4 | 264.3 | 23.9 | 7.3% |
+| json | 66.9 | 243.1 | 27.7 | 7.4% |
+| math | 62.1 | 248.4 | 17.8 | 4.9% |
+| prose | 64.1 | 162.1 | 13.4 | 9.7% |
+| reasoning | 66.9 | 174.5 | 23.8 | 13.1% |
+| summarization | 72.5 | 235.5 | 18.9 | 7.1% |
+| **综合（加权）** | **67** | **213.8** | — | — |
+
+Prefill sweep（冷前缀缓存）：
+
+| 目标深度 | Prompt tokens 中位数 | TTFT p50 (ms) | PP 中位数 (t/s) | PP 1% low (t/s) | PP 99% high (t/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2K | 1,526 | 263.9 | 5,788.5 | 5,748.2 | 5,812.5 |
+| 8K | 5,904 | 1,051.2 | 5,613.5 | 5,604.5 | 5,640.2 |
+| 16K | 11,812 | 2,219.8 | 5,322.1 | 5,309.7 | 5,331.3 |
+| 32K | 23,560 | 3,952.1 | 5,960.8 | 2,608.6 | 6,002.4 |
+| 64K | 47,026 | 5,351.9 | 8,795.9 | 8,708.0 | 8,987.4 |
+
+注：BetterBench 本次运行有 69/160 个样本被 `max_tokens` 截断（43%）；对 thinking 模型，截断样本测到的是思考阶段而非完整回答。带 † 的百分位样本数不足，视为最差观测值更合适。
 
 ### 加上 PHOTON-DSA 的对比
 

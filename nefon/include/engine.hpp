@@ -292,6 +292,11 @@ public:
     // Sample a single token on GPU with full-248K temperature / top-p / top-k (Philox-4x32)
     int64_t sample_token_gpu(const SamplingParams& params, uint64_t step_counter);
 
+    // Repetition-penalty bookkeeping (OpenAI frequency_penalty / presence_penalty).
+    // The histogram counts the tokens generated so far by the current request.
+    void reset_token_counts();
+    void bump_token_count(int token);
+
     // Copy last-token FP32 logits [248320] to host vector (for parity tests / custom sampling)
     void copy_last_logits_to_host(std::vector<float>& out_logits) const;
 
@@ -384,6 +389,7 @@ private:
     float*         d_post_b_      = nullptr;   // [MAX_CHUNK, 4] FP32
     float*         d_logits_        = nullptr; // [8, 248320] FP32
     int64_t*       d_argmax_out_    = nullptr; // [1]
+    int32_t*       d_token_counts_  = nullptr; // [VOCAB_SIZE] repetition-penalty histogram
     float*         d_prev_streams_  = nullptr; // [1, 4, 2048] FP32 pre-collapse stack for drafter
     float*         d_verify_streams_= nullptr; // [8, 4, 2048] FP32 pre-collapse stacks from verify
     half*          d_last_mixed_    = nullptr; // [1, 2048] FP16 post-mixer hidden for DFly2

@@ -1255,4 +1255,61 @@ void launch_speculative_verify_248k(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+// ---------------------------------------------------------------------------
+// Repetition penalties (OpenAI-compatible frequency_penalty / presence_penalty)
+// ---------------------------------------------------------------------------
+
+__global__ void reset_token_counts_kernel(int32_t* counts, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) counts[i] = 0;
+}
+
+__global__ void bump_token_count_kernel(int32_t* counts, int token) {
+    if (threadIdx.x == 0 && blockIdx.x == 0 && token >= 0) atomicAdd(&counts[token], 1);
+}
+
+__global__ void apply_repetition_penalty_kernel(float* logits,
+                                                const int32_t* counts,
+                                                float freq_pen,
+                                                float pres_pen,
+                                                int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int c = counts[i];
+    if (c == 0 && pres_pen == 0.0f) return;
+    float pen = 0.0f;
+    if (c > 0) pen += freq_pen * static_cast<float>(c);
+    if (c > 0) pen += pres_pen;
+    logits[i] -= pen;
+}
+
+void launch_reset_token_counts(int32_t* d_counts, int vocab, cudaStream_t stream) {
+    if (!d_counts || vocab <= 0) return;
+    const int threads = 256;
+    const int blocks = (vocab + threads - 1) / threads;
+    reset_token_counts_kernel<<<blocks, threads, 0, stream>>>(d_counts, vocab);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_bump_token_count(int32_t* d_counts, int token, cudaStream_t stream) {
+    if (!d_counts || token < 0) return;
+    bump_token_count_kernel<<<1, 32, 0, stream>>>(d_counts, token);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_apply_repetition_penalty(float* d_logits,
+                                     const int32_t* d_counts,
+                                     float frequency_penalty,
+                                     float presence_penalty,
+                                     int vocab,
+                                     cudaStream_t stream) {
+    if (!d_logits || !d_counts || vocab <= 0) return;
+    if (frequency_penalty == 0.0f && presence_penalty == 0.0f) return;
+    const int threads = 256;
+    const int blocks = (vocab + threads - 1) / threads;
+    apply_repetition_penalty_kernel<<<blocks, threads, 0, stream>>>(
+        d_logits, d_counts, frequency_penalty, presence_penalty, vocab);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 } // namespace hf

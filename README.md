@@ -218,6 +218,30 @@ cmake --build nefon/build-r9700 -j$(nproc)
 - OpenAI：`http://127.0.0.1:1234/v1/chat/completions`
 - Anthropic：`http://127.0.0.1:1234/v1/messages`
 
+### 生成护栏（防止长输出自陷重复）
+
+实测过的新模型在"精确几何 / 长串数字坐标"类任务上会不收敛：thinking 里反复重写同一份计划，
+或把一小段坐标以 20-token 周期硬重复，直到撞上客户端的 `max_tokens`（实测烧满 65536 token / 约 4.7 分钟）。
+解码本身是忠实的（已用 HF 原始 BF16 权重逐 tile 校验：6-bit 2.45% / 5-bit 4.29% / 4-bit 10.76% / 3-bit 19.35%，
+随位宽单调 = 纯量化误差），`.hfp` 适配器与 PHOTON 在该场景根本没参与（复现时 prompt 只有 154 token）。
+
+因此 `start-nefon.sh` / `start-nefon-model2.sh` 默认带上：
+
+| 参数 | 默认 | 作用 |
+|---|---|---|
+| `--think-budget <tok>` | 8192 | 思考阶段上限；答案另有独立预算（256 token 预留） |
+| `--loop-guard 0\|1` | 1 | 尾段出现"近精确周期"（≥4096 次比较、错配 ≤2%）时自动停止并记日志 |
+| `--default-frequency-penalty <f>` | 0.2 | 客户端没传 `frequency_penalty` 时的服务端默认值；客户端传了则以客户端为准 |
+| `--default-max-tokens` / `--cap-max-tokens` | 24576 / 32768 | 单次生成上限（客户端 `max_tokens` 会被 cap 截断） |
+
+`frequency_penalty` / `presence_penalty` 现在**真正生效**（此前服务端会静默忽略这两个字段）：
+按 OpenAI 语义对**已生成**token 的 logit 施加 `frequency_penalty × 出现次数`（`presence_penalty` 只罚一次）。
+注意：惩罚值越大，模型越不容易重复，但输出也会明显变短（实测 0.3 时同一 prompt 的输出长度约减半），
+并且**设定惩罚后本请求会关闭投机解码**（MTP）——verify 的无损性要求 target 与 drafter 同分布。
+
+诊断开关（可选）：`NEFON_DEBUG_LOOP=/path/loop.jsonl` 会把每个请求的原始 body、采样参数、
+尾部文本与 token id 落盘，`NEFON_LOOP_GUARD=1` 等价于 `--loop-guard 1`。
+
 ## 测试和验证
 
 ```bash

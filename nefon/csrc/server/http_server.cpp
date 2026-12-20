@@ -1359,6 +1359,15 @@ void OpenAiHttpServer::run() {
         const float temperature = json_float_or(body, "temperature", cfg_.default_temperature);
         const float top_p = json_float_or(body, "top_p", cfg_.default_top_p);
         const int top_k = json_int_or(body, "top_k", cfg_.default_top_k);
+        // OpenAI-style repetition penalties (applied to generated tokens only).
+        // A non-zero penalty disables speculative decoding for this request:
+        // the verify path compares the target against an un-penalised drafter and
+        // would no longer be lossless.
+        float repetition_penalty = json_float_or(body, "frequency_penalty", cfg_.default_frequency_penalty);
+        float presence_penalty = json_float_or(body, "presence_penalty", 0.0f);
+        repetition_penalty = std::clamp(repetition_penalty, -2.0f, 2.0f);
+        presence_penalty = std::clamp(presence_penalty, -2.0f, 2.0f);
+        const bool use_repetition_penalty = (repetition_penalty != 0.0f || presence_penalty != 0.0f);
         int max_tokens = cfg_.default_max_tokens;
         if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
             max_tokens = body["max_tokens"].get<int>();
@@ -1496,6 +1505,7 @@ void OpenAiHttpServer::run() {
                                    (engine_.max_batch_slots() > 1) &&
                                    !has_visuals &&
                                    forced_tool_ids.empty() &&
+                                   !use_repetition_penalty &&
                                    (think_limit(cfg_.think_budget, client_think, max_tokens) == 0) &&
                                    (static_cast<int>(prompt_ids.size()) + max_tokens + 16 <= engine_.slot_kv_cap());
             if (can_batch) {
@@ -1508,6 +1518,8 @@ void OpenAiHttpServer::run() {
                     job->sp.top_p = top_p;
                     job->sp.top_k = top_k;
                     job->sp.seed = seed;
+                    job->sp.frequency_penalty = repetition_penalty;
+                    job->sp.presence_penalty = presence_penalty;
                     job->max_tokens = max_tokens;
                     job->has_explicit_seed = has_explicit_seed;
                     job->is_anthropic = false;
@@ -1663,6 +1675,9 @@ void OpenAiHttpServer::run() {
                 sp.top_p = top_p;
                 sp.top_k = top_k;
                 sp.seed = seed;
+                sp.frequency_penalty = repetition_penalty;
+                sp.presence_penalty = presence_penalty;
+                if (use_repetition_penalty) engine_.reset_token_counts();
 
                 auto emit_token = [&](int64_t tok_id) -> bool {
                     if (req.is_connection_closed()) { finish_reason = "stop"; return false; }
@@ -1670,6 +1685,7 @@ void OpenAiHttpServer::run() {
                     telemetry_.add_output_tokens(1);
                     think.observe(tok_id);
                     force_tool.observe(tok_id);
+                    if (use_repetition_penalty) engine_.bump_token_count(static_cast<int>(tok_id));
                     if (tok_.is_stop_token(tok_id)) {
                         finish_reason = "stop";
                         return false;
@@ -1712,7 +1728,8 @@ void OpenAiHttpServer::run() {
                     const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2() || !engine_.has_mtp())
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_window_capacity() - 1);
-                    const bool can_spec = !force_tool.active() && (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
+                    const bool can_spec = !force_tool.active() && !use_repetition_penalty &&
+                        (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, spec_room);
                         auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -1831,7 +1848,7 @@ void OpenAiHttpServer::run() {
             const char* p = std::getenv("NEFON_DEBUG_LOOP");
             if (p && *p) { dbg->enabled = true; dbg->path = p; }
             const char* g = std::getenv("NEFON_LOOP_GUARD");
-            dbg->guard = (g && *g) ? (std::atoi(g) != 0) : dbg->enabled;
+            dbg->guard = cfg_.loop_guard || ((g && *g) ? (std::atoi(g) != 0) : dbg->enabled);
         }
         std::string dbg_request;
         if (dbg->enabled) {
@@ -1849,6 +1866,7 @@ void OpenAiHttpServer::run() {
                                        (engine_.max_batch_slots() > 1) &&
                                        !has_visuals_stream &&
                                        sp_forced_ids->empty() &&
+                                       !use_repetition_penalty &&
                                        (think_limit(cfg_.think_budget, client_think, max_tokens) == 0) &&
                                        (static_cast<int>(sp_prompt->size()) + max_tokens + 16 <= engine_.slot_kv_cap());
                 if (can_batch) {
@@ -1865,6 +1883,8 @@ void OpenAiHttpServer::run() {
                         job->sp.top_p = top_p;
                         job->sp.top_k = top_k;
                         job->sp.seed = seed;
+                        job->sp.frequency_penalty = repetition_penalty;
+                        job->sp.presence_penalty = presence_penalty;
                         job->max_tokens = max_tokens;
                         job->has_explicit_seed = has_explicit_seed;
                         job->is_anthropic = false;
@@ -2180,6 +2200,9 @@ void OpenAiHttpServer::run() {
                     sp.top_p = top_p;
                     sp.top_k = top_k;
                     sp.seed = seed;
+                    sp.frequency_penalty = repetition_penalty;
+                    sp.presence_penalty = presence_penalty;
+                    if (use_repetition_penalty) engine_.reset_token_counts();
 
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) {
@@ -2194,6 +2217,7 @@ void OpenAiHttpServer::run() {
                             finish_reason = "stop";
                             return false;
                         }
+                        if (use_repetition_penalty) engine_.bump_token_count(static_cast<int>(tok_id));
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (dbg && (dbg->enabled || dbg->guard)) {
                             dbg->add(tok_id, piece);
@@ -2265,7 +2289,8 @@ void OpenAiHttpServer::run() {
                         const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2() || !engine_.has_mtp())
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_window_capacity() - 1);
-                        const bool can_spec = !force_tool.active() && (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
+                        const bool can_spec = !force_tool.active() && !use_repetition_penalty &&
+                        (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, spec_room);
                             auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -2448,6 +2473,14 @@ void OpenAiHttpServer::run() {
         const float temperature = json_float_or(body, "temperature", cfg_.default_temperature);
         const float top_p = json_float_or(body, "top_p", cfg_.default_top_p);
         const int top_k = json_int_or(body, "top_k", cfg_.default_top_k);
+        // OpenAI-style repetition penalties (generated tokens only).  A non-zero
+        // penalty disables speculation for this request (the verify path is only
+        // lossless when target and drafter share the same distribution).
+        float repetition_penalty = json_float_or(body, "frequency_penalty", cfg_.default_frequency_penalty);
+        float presence_penalty = json_float_or(body, "presence_penalty", 0.0f);
+        repetition_penalty = std::clamp(repetition_penalty, -2.0f, 2.0f);
+        presence_penalty = std::clamp(presence_penalty, -2.0f, 2.0f);
+        const bool use_repetition_penalty = (repetition_penalty != 0.0f || presence_penalty != 0.0f);
         int max_tokens = cfg_.default_max_tokens;
         if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
             max_tokens = body["max_tokens"].get<int>();
@@ -2589,6 +2622,9 @@ void OpenAiHttpServer::run() {
                 sp.top_p = top_p;
                 sp.top_k = top_k;
                 sp.seed = seed;
+                sp.frequency_penalty = repetition_penalty;
+                sp.presence_penalty = presence_penalty;
+                if (use_repetition_penalty) engine_.reset_token_counts();
 
                 auto emit_token = [&](int64_t tok_id) -> bool {
                     if (req.is_connection_closed()) { stop_reason = "end_turn"; return false; }
@@ -2596,6 +2632,7 @@ void OpenAiHttpServer::run() {
                     telemetry_.add_output_tokens(1);
                     think.observe(tok_id);
                     force_tool.observe(tok_id);
+                    if (use_repetition_penalty) engine_.bump_token_count(static_cast<int>(tok_id));
                     if (tok_.is_stop_token(tok_id)) {
                         stop_reason = "end_turn";
                         return false;
@@ -2632,7 +2669,8 @@ void OpenAiHttpServer::run() {
                     const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2() || !engine_.has_mtp())
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_window_capacity() - 1);
-                    const bool can_spec = !force_tool.active() && (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
+                    const bool can_spec = !force_tool.active() && !use_repetition_penalty &&
+                        (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, spec_room);
                         auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -2934,6 +2972,9 @@ void OpenAiHttpServer::run() {
                     sp.top_p = top_p;
                     sp.top_k = top_k;
                     sp.seed = seed;
+                    sp.frequency_penalty = repetition_penalty;
+                    sp.presence_penalty = presence_penalty;
+                    if (use_repetition_penalty) engine_.reset_token_counts();
 
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) { stop_reason = "end_turn"; return false; }
@@ -2941,6 +2982,7 @@ void OpenAiHttpServer::run() {
                         telemetry_.add_output_tokens(1);
                         think.observe(tok_id);
                         force_tool.observe(tok_id);
+                        if (use_repetition_penalty) engine_.bump_token_count(static_cast<int>(tok_id));
                         if (tok_.is_stop_token(tok_id)) { stop_reason = "end_turn"; return false; }
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (!piece.empty()) {
@@ -2985,7 +3027,8 @@ void OpenAiHttpServer::run() {
                         const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2() || !engine_.has_mtp())
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_window_capacity() - 1);
-                        const bool can_spec = !force_tool.active() && (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
+                        const bool can_spec = !force_tool.active() && !use_repetition_penalty &&
+                        (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, spec_room);
                             auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);

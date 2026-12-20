@@ -49,6 +49,12 @@ struct ServerConfig {
     // Derive a thinking budget from the request's reasoning_effort (see effort_think_budget) when the
     // request sends no explicit budget. Off by default for the same reason as think_budget.
     bool think_budget_from_effort = false;
+    // Repetition-loop guard: stop a request whose tail becomes near-exactly
+    // periodic (the model repeating a block until max_tokens).
+    bool loop_guard = false;
+    // Server-side default for OpenAI's frequency_penalty (used when the client
+    // does not send one). 0 = off.
+    float default_frequency_penalty = 0.0f;
     int photon_threshold = 8192;
     int device_id = 0;                     // GPU device index for cudaSetDevice on worker threads
     bool web_fetch_enabled = false;        // --web-tools / --no-web-tools (opt-in by default)

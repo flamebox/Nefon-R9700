@@ -1064,7 +1064,8 @@ void gdn_wy_conv_norm_prep_fused_kernel(
 //   - Masks qk_to_lintra in-place: L_intra[i, j] = (i >= j) ? QK[i, j] * exp(g[i] - g[j]) : 0
 //   - Computes exact unit lower-triangular inverse M = (I + A)^(-1) via 16x16 -> 32x32 -> 64x64 block doubling
 //   - Overwrites kk_to_ainv in-place with M so Tensor-Core cuBLAS computes U = M @ V_scaled, W = M @ K_scaled!
-// Grid: (num_chunks, 32 V-heads), 128 threads/CTA (4 warps/CTA -> 4 CTAs/SM!)
+// Grid: (num_chunks, 32 V-heads), 256 threads/CTA (8 warps/CTA, 1 warp per 16x16
+// diagonal block; warps 4..7 must NOT participate in section 1's LDS updates).
 template <bool IN_FP16 = false>
 __global__ __launch_bounds__(256)
 void gdn_wy_invert_tril_64x64_kernel(
@@ -1116,7 +1117,7 @@ void gdn_wy_invert_tril_64x64_kernel(
     // 1. Invert all four independent 16x16 diagonal blocks (1 warp per block, lanes 0..15 = cols!)
     {
         const int b0 = warp * 16;
-        if (lane < 16) {
+        if (warp < 4 && lane < 16) {
             float col[16];
             #pragma unroll
             for (int r = 0; r < 16; ++r) col[r] = (r == lane) ? 1.0f : 0.0f;

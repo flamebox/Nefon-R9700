@@ -284,6 +284,77 @@ void respond_invalid_visual(httplib::Response& res, const std::string& client_me
 
 } // namespace
 
+namespace {
+
+// Debug-only repetition detector (opt-in via NEFON_DEBUG_LOOP=<path>).
+//
+// Symptom it targets: the model emits the same block over and over until the
+// client's max_tokens cap (observed: 64000 tokens of a repeated paragraph).
+// This records the generated token ids + text, finds the dominant repetition
+// period and dumps one JSON line per request so the failing request can be
+// replayed offline.  Disabled (zero cost) unless the env var is set.
+struct LoopDetector {
+    bool enabled = false;
+    std::string path;
+    std::vector<int64_t> toks;
+    std::string text;
+    size_t text_cap = 96 * 1024;
+
+    LoopDetector() {
+        const char* p = std::getenv("NEFON_DEBUG_LOOP");
+        if (p && *p) { enabled = true; path = p; }
+    }
+
+    void add(int64_t tok, const std::string& piece) {
+        if (!enabled) return;
+        toks.push_back(tok);
+        if (text.size() < text_cap) text += piece;
+    }
+
+    // Smallest p such that the tail is (nearly) p-periodic.  Only periods with at
+    // least MIN_CMP comparisons are considered, otherwise a short window makes the
+    // ratio meaningless (and produces false positives).
+    static constexpr int MIN_CMP = 512;
+    int period() const {
+        const int n = static_cast<int>(toks.size());
+        if (n < 2 * MIN_CMP) return 0;
+        const int win = std::min(n, 8192);
+        const int64_t* t = toks.data() + (n - win);
+        for (int p = 4; p + MIN_CMP <= win; ++p) {
+            int match = 0;
+            for (int i = p; i < win; ++i) if (t[i] == t[i - p]) ++match;
+            const double ratio = static_cast<double>(match) / (win - p);
+            if (ratio > 0.98) return p;
+        }
+        return 0;
+    }
+
+    void dump(long long rseq, size_t prompt_tokens, int restored, int out_tokens,
+              const std::string& finish_reason, const std::string& req_digest) {
+        if (!enabled) return;
+        const int p = period();
+        nlohmann::json j;
+        j["req"] = rseq;
+        j["prompt_tokens"] = prompt_tokens;
+        j["restored_tokens"] = restored;
+        j["out_tokens"] = out_tokens;
+        j["finish_reason"] = finish_reason;
+        j["repeat_period"] = p;
+        j["request"] = req_digest;
+        j["tail_text"] = text.size() > 8192 ? text.substr(text.size() - 8192) : text;
+        j["tail_tokens"] = toks.size() > 512
+            ? nlohmann::json(std::vector<int64_t>(toks.end() - 512, toks.end()))
+            : nlohmann::json(std::vector<int64_t>(toks.begin(), toks.end()));
+        std::FILE* f = std::fopen(path.c_str(), "a");
+        if (!f) return;
+        std::fputs(j.dump().c_str(), f);
+        std::fputc('\n', f);
+        std::fclose(f);
+    }
+};
+
+} // namespace
+
 OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
                                    const Qwen4Tokenizer& tokenizer,
                                    const ServerConfig& cfg,
@@ -1792,6 +1863,36 @@ void OpenAiHttpServer::run() {
         auto sp_visual_grids = std::make_shared<std::vector<VisualGrid>>(std::move(visual_grids));
         auto sp_visual_keys = std::make_shared<std::vector<VisualAttachmentKey>>(std::move(visual_keys));
         const bool has_visuals_stream = has_visuals;
+        // Debug-only capture of the request + generated tokens (NEFON_DEBUG_LOOP=<path>).
+        auto dbg = std::make_shared<LoopDetector>();
+        std::string dbg_request;
+        if (dbg->enabled) {
+            nlohmann::json d;
+            d["model"] = body.value("model", std::string());
+            d["max_tokens"] = max_tokens;
+            d["temperature"] = temperature;
+            d["top_p"] = top_p;
+            d["top_k"] = top_k;
+            d["n_messages"] = (body.contains("messages") && body["messages"].is_array())
+                                  ? body["messages"].size() : 0;
+            d["n_tools"] = (body.contains("tools") && body["tools"].is_array()) ? body["tools"].size() : 0;
+            d["has_images"] = body.contains("messages")
+                                  ? body.dump().find("image_url") != std::string::npos : false;
+            std::string mtext;
+            if (body.contains("messages") && body["messages"].is_array()) {
+                for (const auto& m : body["messages"]) {
+                    if (!m.is_object()) continue;
+                    const std::string role = m.value("role", std::string());
+                    std::string content;
+                    if (m.contains("content") && m["content"].is_string()) content = m["content"].get<std::string>();
+                    else if (m.contains("content")) content = m["content"].dump();
+                    mtext += "[" + role + "] " + content + "\n";
+                    if (mtext.size() > 12000) { mtext += "...<truncated>\n"; break; }
+                }
+            }
+            d["messages"] = mtext.size() > 12000 ? mtext.substr(0, 12000) : mtext;
+            dbg_request = d.dump();
+        }
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
                 const bool can_batch = (scheduler_ != nullptr) &&
@@ -2002,6 +2103,15 @@ void OpenAiHttpServer::run() {
                             static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms,
                             spec_steps, m1_steps, batch_steps,
                             spec_steps > 0 ? double(spec_accepted) / spec_steps : 0.0, double(job->sp.temperature));
+                        if (dbg && dbg->enabled) {
+                            dbg->dump(static_cast<long long>(rseq), pids.size(), restored, out_tokens,
+                                       finish_reason, dbg_request);
+                            if (dbg->period() > 0) {
+                                std::fprintf(stderr,
+                                    "[Req #%llu] REPETITION detected: period=%d tokens over the last %zu tokens\n",
+                                    static_cast<unsigned long long>(rseq), dbg->period(), dbg->toks.size());
+                            }
+                        }
                     } catch (const RequestCancelled&) {
                         ++stats_.cancelled;
                         std::fprintf(stderr, "[Req #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
@@ -2135,6 +2245,7 @@ void OpenAiHttpServer::run() {
                             return false;
                         }
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
+                        if (dbg && dbg->enabled) dbg->add(tok_id, piece);
                         if (!piece.empty()) {
                             auto [dr, dc] = splitter.feed(piece);
                             if (!dr.empty()) {
@@ -2290,6 +2401,15 @@ void OpenAiHttpServer::run() {
                         spec.total_spec_steps > 0 ? double(spec.total_accepted) / spec.total_spec_steps : 0.0,
                         double(sp.temperature));
                 if (has_visuals) std::fprintf(stderr, "[Req #%llu] visual: decode+embed %.0fms\n", static_cast<unsigned long long>(rseq), visual_ms);
+                if (dbg && dbg->enabled) {
+                    dbg->dump(static_cast<long long>(rseq), pids.size(), restored, out_tokens,
+                               finish_reason, dbg_request);
+                    if (dbg->period() > 0) {
+                        std::fprintf(stderr,
+                            "[Req #%llu] REPETITION detected: period=%d tokens over the last %zu tokens\n",
+                            static_cast<unsigned long long>(rseq), dbg->period(), dbg->toks.size());
+                    }
+                }
                 } catch (const RequestCancelled&) {
                     ++stats_.cancelled;
                     std::fprintf(stderr, "[Req #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));

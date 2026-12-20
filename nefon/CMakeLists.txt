@@ -176,6 +176,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_utf8_stream PRIVATE nefon_core)
     add_test(NAME utf8_stream COMMAND test_utf8_stream)
 
+    add_executable(test_loop_detector tests/test_loop_detector.cpp)
+    target_include_directories(test_loop_detector PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME loop_detector COMMAND test_loop_detector)
+
     add_executable(test_prefix_hash_chain tests/test_prefix_hash_chain.cpp)
     target_link_libraries(test_prefix_hash_chain PRIVATE nefon_core)
     add_test(NAME prefix_hash_chain COMMAND test_prefix_hash_chain)

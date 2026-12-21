@@ -1501,6 +1501,13 @@ void OpenAiHttpServer::run() {
         const int64_t created = static_cast<int64_t>(std::time(nullptr));
 
         if (!stream) {
+            auto dbg = std::make_shared<LoopDetector>();
+            {
+                const char* p = std::getenv("NEFON_DEBUG_LOOP");
+                if (p && *p) { dbg->enabled = true; dbg->path = p; }
+                const char* g = std::getenv("NEFON_LOOP_GUARD");
+                dbg->guard = cfg_.loop_guard || ((g && *g) ? (std::atoi(g) != 0) : dbg->enabled);
+            }
             const bool can_batch = (scheduler_ != nullptr) &&
                                    (engine_.max_batch_slots() > 1) &&
                                    !has_visuals &&
@@ -1679,6 +1686,7 @@ void OpenAiHttpServer::run() {
                 sp.presence_penalty = presence_penalty;
                 if (use_repetition_penalty) engine_.reset_token_counts();
 
+                bool want_think_close = false;
                 auto emit_token = [&](int64_t tok_id) -> bool {
                     if (req.is_connection_closed()) { finish_reason = "stop"; return false; }
                     ++out_tokens;
@@ -1686,6 +1694,13 @@ void OpenAiHttpServer::run() {
                     think.observe(tok_id);
                     force_tool.observe(tok_id);
                     if (use_repetition_penalty) engine_.bump_token_count(static_cast<int>(tok_id));
+                    if (dbg && dbg->guard && think.in_think && dbg->dup_persisting(0.35)) {
+                        std::fprintf(stderr,
+                            "[Req #%llu] reasoning not converging (dup=%.2f) at out=%d -> closing reasoning\n",
+                            static_cast<unsigned long long>(rseq), dbg->dup_ratio(), out_tokens);
+                        dbg->clear_history();
+                        want_think_close = true;
+                    }
                     if (tok_.is_stop_token(tok_id)) {
                         finish_reason = "stop";
                         return false;
@@ -1750,6 +1765,12 @@ void OpenAiHttpServer::run() {
                     }
                     if (cont && force_tool.due()) {
                         cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token);
+                    }
+                    if (cont && want_think_close) {
+                        want_think_close = false;
+                        cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
+                                                 force_tool.consume_for_think_close());
+                        spec.notify_phase_transition();
                     }
                     if (cont && think.due()) {
                         cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
@@ -2204,6 +2225,7 @@ void OpenAiHttpServer::run() {
                     sp.presence_penalty = presence_penalty;
                     if (use_repetition_penalty) engine_.reset_token_counts();
 
+                    bool want_think_close = false;
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) {
                             finish_reason = "stop";
@@ -2228,6 +2250,18 @@ void OpenAiHttpServer::run() {
                                     std::fprintf(stderr,
                                         "[Req #%llu] high n-gram repetition (%.2f of the tail) at out=%d\n",
                                         static_cast<unsigned long long>(rseq), sem, out_tokens);
+                                }
+                                // Not converging: the model rewrites the same plan over and
+                                // over instead of reasoning forward.  Close the reasoning
+                                // phase so it can still produce the answer - do NOT cut the
+                                // thinking budget of a legitimately long reasoning pass.
+                                if (!loop_p && think.in_think && dbg->dup_persisting(0.35)) {
+                                    std::fprintf(stderr,
+                                        "[Req #%llu] reasoning not converging (dup=%.2f) at out=%d -> closing reasoning\n",
+                                        static_cast<unsigned long long>(rseq),
+                                        dbg->dup_ratio(), out_tokens);
+                                    dbg->clear_history();
+                                    want_think_close = true;
                                 }
                                 if (loop_p > 0) {
                                     std::fprintf(stderr,
@@ -2313,6 +2347,13 @@ void OpenAiHttpServer::run() {
                         }
                         if (cont && force_tool.due()) {
                             cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                            flush_sse();
+                        }
+                        if (cont && want_think_close) {
+                            want_think_close = false;
+                            cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
+                                                     force_tool.consume_for_think_close());
+                            spec.notify_phase_transition();
                             flush_sse();
                         }
                         if (cont && think.due()) {

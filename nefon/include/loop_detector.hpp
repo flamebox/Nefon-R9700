@@ -40,6 +40,7 @@ struct LoopDetector {
     std::string text;
     size_t text_cap = 96 * 1024;
     int  strikes = 0;              // consecutive detections
+    int  dup_strikes = 0;          // consecutive long-span repetition hits
     bool tripped = false;
 
     void reset() {
@@ -146,6 +147,49 @@ struct LoopDetector {
 
     // Heavy n-gram repetition (reported, not used to stop a request).
     double semantic_repeat_ratio() const { return ngram_repeat_ratio(); }
+
+    // Fraction of the last `span` tokens whose k-gram already occurred inside
+    // the same span.  This is what separates "the model is reasoning for tens of
+    // thousands of tokens" (ratio stays low: the content keeps moving forward)
+    // from "the model is not converging" (it rewrites the same plan over and
+    // over: the ratio explodes).
+    // Requires a *full* span, so short reasoning is never affected.
+    double dup_ratio(size_t k = 32, size_t span = 16384) const {
+        const size_t n = toks.size();
+        if (n < span) return 0.0;
+        const int64_t* t = toks.data() + (n - span);
+        std::unordered_map<uint64_t, uint32_t> seen;
+        seen.reserve(span);
+        size_t dup = 0;
+        for (size_t i = 0; i + k <= span; ++i) {
+            uint64_t h = 1469598103934665603ull;
+            for (size_t j = 0; j < k; ++j) { h ^= static_cast<uint64_t>(t[i + j]); h *= 1099511628211ull; }
+            auto it = seen.find(h);
+            if (it != seen.end()) ++dup; else seen.emplace(h, 1);
+        }
+        const size_t grams = span - k + 1;
+        return grams ? static_cast<double>(dup) / grams : 0.0;
+    }
+
+    // Two-strike version of dup_ratio(): the repetition must persist across two
+    // consecutive checks before the caller acts on it.
+    bool dup_persisting(double threshold, size_t k = 32, size_t span = 16384) {
+        if (dup_ratio(k, span) > threshold) {
+            ++dup_strikes;
+            if (dup_strikes >= 2) { dup_strikes = 0; return true; }
+        } else {
+            dup_strikes = 0;
+        }
+        return false;
+    }
+
+    // Drop the token history (used after the reasoning phase was closed: the
+    // answer phase must not be judged by the reasoning-phase repetition).
+    void clear_history() {
+        toks.clear();
+        strikes = 0;
+        dup_strikes = 0;
+    }
 
     // Combined check (diagnostics): exact period OR heavy n-gram repetition.
     // `kind` is 1 for a periodic loop, 2 for an n-gram loop.

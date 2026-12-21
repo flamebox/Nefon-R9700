@@ -145,6 +145,37 @@ int main() {
         check(d.detect() > 0, "live artifact (20-token period) is detected");
     }
 
+
+    // 9) long-span duplication: the model rewrites the same plan over and over
+    //    (not an exact period) -> caught by dup_ratio, while steadily progressing
+    //    reasoning stays well below the threshold.
+    {
+        LoopDetector d;
+        d.enabled = true;
+        std::mt19937 rng(7);
+        // (a) progressing reasoning: every block is new
+        for (int i = 0; i < 30000; ++i) d.add(static_cast<int64_t>(rng() % 1000000 + 1), "w");
+        const double progressing = d.dup_ratio();
+        // (b) not converging: the same four blocks are rewritten over and over
+        LoopDetector e;
+        e.enabled = true;
+        const std::vector<std::vector<int64_t>> blocks = {
+            {11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42},
+            {51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82},
+            {91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122},
+        };
+        for (int rep = 0; rep < 700; ++rep)
+            for (const auto& b : blocks)
+                for (int64_t t : b) e.add(t, "x");
+        const double looping = e.dup_ratio();
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "progressing reasoning stays below threshold (dup=%.3f)", progressing);
+        check(progressing < 0.35, buf);
+        std::snprintf(buf, sizeof(buf), "non-converging reasoning is flagged (dup=%.3f)", looping);
+        check(looping > 0.35, buf);
+        check(e.dup_persisting(0.35) || e.dup_persisting(0.35), "dup_persisting needs two strikes");
+    }
+
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

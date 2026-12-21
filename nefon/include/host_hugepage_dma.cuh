@@ -18,6 +18,7 @@ struct HugePageRegion {
     bool is_hugetlb = false;
     bool is_mmap_file = false;
     bool cuda_registered = false;
+    bool is_host_alloc = false; // HIP: allocated with hipHostMalloc (pinned/mapped, not KFD userptr)
     int fd = -1;
 };
 

@@ -23,18 +23,30 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
     HugePageRegion r{};
     size_t aligned = (bytes + HUGEPAGE_2M - 1) & ~(HUGEPAGE_2M - 1);
 #if defined(NEFON_USE_HIP)
-    // On Linux AMD KFD (especially gfx1103 / gfx1150 UMA APUs), THP / hugepages on
-    // hipHostRegister userptr buffers can trigger amdgpu MES queue-eviction resets.
+    // On Linux AMD KFD, hipHostRegister userptr buffers (especially with THP/hugepages) can
+    // trigger amdgpu MES queue-eviction resets/wedges, and register userptr pages are still
+    // represented by HMM ranges that can be evicted under memory pressure. Prefer a true
+    // pinned/mapped host allocation (cudaHostAlloc -> hipHostMalloc) and keep it mlocked.
     (void)strict_hugepages;
     void* ptr = nullptr;
-    if (posix_memalign(&ptr, HUGEPAGE_2M, aligned) != 0) {
-        throw std::runtime_error("posix_memalign failed for " + std::to_string(aligned >> 20) + " MiB");
+    cudaError_t ha_err = cudaHostAlloc(&ptr, aligned, cudaHostAllocDefault);
+    if (ha_err == cudaSuccess && ptr != nullptr) {
+        r.ptr = ptr;
+        r.bytes = aligned;
+        r.is_hugetlb = false;
+        r.is_host_alloc = true;
+    } else {
+        (void)cudaGetLastError();
+        ptr = nullptr;
+        if (posix_memalign(&ptr, HUGEPAGE_2M, aligned) != 0) {
+            throw std::runtime_error("posix_memalign failed for " + std::to_string(aligned >> 20) + " MiB");
+        }
+        hf::hip_uma::advise_no_thp_linux(ptr, aligned);
+        std::memset(ptr, 0, aligned);
+        r.ptr = ptr;
+        r.bytes = aligned;
+        r.is_hugetlb = false;
     }
-    hf::hip_uma::advise_no_thp_linux(ptr, aligned);
-    std::memset(ptr, 0, aligned);
-    r.ptr = ptr;
-    r.bytes = aligned;
-    r.is_hugetlb = false;
 #else
     void* ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE, -1, 0);
@@ -59,11 +71,27 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
     }
 #endif
 
-    if (register_cuda) {
+    if (r.is_host_alloc) {
+        // hipHostMalloc already returns pinned, device-mapped memory; avoid hipHostRegister
+        // (KFD userptr). mlock makes the pages unevictable under CPU memory pressure.
+#if !defined(_WIN32)
+        if (mlock(r.ptr, r.bytes) != 0) {
+            std::fprintf(stderr, "[HostDMA] warning: mlock(%zu MiB) failed; host region may be evictable\n",
+                         r.bytes >> 20);
+        }
+#endif
+    } else if (register_cuda) {
         unsigned int flags = cudaHostRegisterMapped;
         if (read_only) flags |= cudaHostRegisterReadOnly;
         HF_CUDA_CHECK(cudaHostRegister(r.ptr, r.bytes, flags));
         r.cuda_registered = true;
+#if defined(NEFON_USE_HIP) && !defined(_WIN32)
+        // Best-effort: pin userptr pages against swapping/eviction as well.
+        if (mlock(r.ptr, r.bytes) != 0) {
+            std::fprintf(stderr, "[HostDMA] warning: mlock(%zu MiB) failed; userptr region may be evictable\n",
+                         r.bytes >> 20);
+        }
+#endif
     }
     return r;
 }
@@ -100,6 +128,8 @@ void HostHugePageDma::free_hugepage(HugePageRegion& r) {
         if (r.is_mmap_file) {
             munmap(r.ptr, r.bytes);
             if (r.fd >= 0) close(r.fd);
+        } else if (r.is_host_alloc) {
+            (void)cudaFreeHost(r.ptr);
         } else if (r.is_hugetlb) {
             munmap(r.ptr, r.bytes);
         } else {

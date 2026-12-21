@@ -11,16 +11,6 @@ struct SamplingParams {
     float top_p       = 1.0f; // (0, 1]
     int   top_k       = 0;    // <= 0 -> disabled
     uint64_t seed     = 42;
-    // OpenAI-style repetition penalties, applied to the *generated* tokens only.
-    //   frequency_penalty: logit -= penalty * (number of times the token was
-    //                      already generated)
-    //   presence_penalty:  logit -= penalty * (token was generated at least once)
-    // Both need the per-request token histogram (d_token_counts) and are only
-    // valid on the M=1 sampling path - the speculative verify path would break
-    // its lossless property (the drafter's distribution is not penalised), so
-    // the server disables speculation while a penalty is active.
-    float frequency_penalty = 0.0f;
-    float presence_penalty  = 0.0f;
 };
 
 struct SpeculativeAcceptResult {
@@ -42,19 +32,6 @@ void launch_sample_single_248k(
     int64_t* d_out_token,        // [1]
     cudaStream_t stream
 );
-
-// Repetition-penalty helpers (see SamplingParams).
-//   - reset:  clears the per-request token histogram
-//   - bump:   counts one more occurrence of `token`
-//   - apply:  subtracts penalty * count from the logits (in place)
-void launch_reset_token_counts(int32_t* d_counts, int vocab, cudaStream_t stream);
-void launch_bump_token_count(int32_t* d_counts, int token, cudaStream_t stream);
-void launch_apply_repetition_penalty(float* d_logits,
-                                     const int32_t* d_counts,
-                                     float frequency_penalty,
-                                     float presence_penalty,
-                                     int vocab,
-                                     cudaStream_t stream);
 
 // Evaluate exact Leviathan speculative acceptance for K draft tokens against (K+1) target
 // logit rows `[K+1, 248320]`.

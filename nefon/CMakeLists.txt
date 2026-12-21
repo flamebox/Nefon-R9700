@@ -169,21 +169,12 @@ if(BUILD_TESTING)
             tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_exl3_kbit_parity.cu
             tests/test_exl3_kbit_moe_parity.cu
-            tests/test_repeat_penalty.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
     add_executable(test_utf8_stream tests/test_utf8_stream.cpp)
     target_link_libraries(test_utf8_stream PRIVATE nefon_core)
     add_test(NAME utf8_stream COMMAND test_utf8_stream)
-
-    add_executable(test_loop_detector tests/test_loop_detector.cpp)
-    target_include_directories(test_loop_detector PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    add_test(NAME loop_detector COMMAND test_loop_detector)
-
-    add_executable(test_repeat_penalty tests/test_repeat_penalty.cu)
-    target_link_libraries(test_repeat_penalty PRIVATE nefon_core)
-    add_test(NAME repeat_penalty COMMAND test_repeat_penalty)
 
     add_executable(test_prefix_hash_chain tests/test_prefix_hash_chain.cpp)
     target_link_libraries(test_prefix_hash_chain PRIVATE nefon_core)

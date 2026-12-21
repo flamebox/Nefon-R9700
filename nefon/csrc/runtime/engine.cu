@@ -1348,7 +1348,6 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     constexpr size_t MV = DualSlotRecurrentState::MAX_VERIFY_TOK;
     d_logits_        = sb.alloc_typed<float>(MV * ModelConfig::VOCAB_SIZE);
     d_argmax_out_    = sb.alloc_typed<int64_t>(1);
-    d_token_counts_  = sb.alloc_typed<int32_t>(ModelConfig::VOCAB_SIZE);
     d_prev_streams_  = sb.alloc_typed<float>(ModelConfig::HC_FLAT_DIM);
     d_verify_streams_= sb.alloc_typed<float>(MV * ModelConfig::HC_FLAT_DIM);
     d_last_mixed_    = sb.alloc_typed<half>(ModelConfig::HIDDEN_SIZE);
@@ -6571,30 +6570,12 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
 }
 
 int64_t HyperFoldEngine::sample_token_gpu(const SamplingParams& params, uint64_t step_counter) {
-    // Repetition penalties are applied to the logits of the current position
-    // before sampling.  The next forward overwrites d_logits_, so no undo is
-    // needed.  The cached argmax (computed during the forward) has to be
-    // invalidated because it does not know about the penalty.
-    if (params.frequency_penalty != 0.0f || params.presence_penalty != 0.0f) {
-        launch_apply_repetition_penalty(d_logits_, d_token_counts_,
-                                         params.frequency_penalty, params.presence_penalty,
-                                         ModelConfig::VOCAB_SIZE, stream_compute_);
-        last_fwd_computed_argmax_ = false;
-    }
     if (params.temperature <= 1e-5f) return sample_argmax_gpu();
     launch_sample_single_248k(d_logits_, params, step_counter, d_work_scratch_, d_argmax_out_, stream_compute_);
     int64_t id = 0;
     HF_CUDA_CHECK(cudaMemcpyAsync(&id, d_argmax_out_, sizeof(int64_t), cudaMemcpyDeviceToHost, stream_compute_));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     return id;
-}
-
-void HyperFoldEngine::reset_token_counts() {
-    launch_reset_token_counts(d_token_counts_, ModelConfig::VOCAB_SIZE, stream_compute_);
-}
-
-void HyperFoldEngine::bump_token_count(int token) {
-    launch_bump_token_count(d_token_counts_, token, stream_compute_);
 }
 
 int64_t HyperFoldEngine::sample_argmax_gpu() {

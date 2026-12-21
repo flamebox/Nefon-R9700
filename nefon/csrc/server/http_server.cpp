@@ -1,7 +1,6 @@
 #include "http_server.hpp"
 #include "server_helpers.hpp"
 #include "think_budget.hpp"
-#include "loop_detector.hpp"
 #ifndef NEFON_VERSION
 #define NEFON_VERSION "dev"
 #endif
@@ -281,36 +280,6 @@ void respond_invalid_visual(httplib::Response& res, const std::string& client_me
             {"code", code}
         }}}.dump(), "application/json");
     }
-}
-
-} // namespace
-
-namespace {
-
-// Writes one JSON line per request with the repetition evidence (only when
-// NEFON_DEBUG_LOOP is set).  Kept next to the detector so the artifact is
-// always in the same place as the log line.
-void dump_loop_artifact(const LoopDetector& d, long long rseq, size_t prompt_tokens,
-                        int restored, int out_tokens, const std::string& finish_reason,
-                        const std::string& req_digest) {
-    if (!d.enabled || d.path.empty()) return;
-    nlohmann::json j;
-    j["req"] = rseq;
-    j["prompt_tokens"] = prompt_tokens;
-    j["restored_tokens"] = restored;
-    j["out_tokens"] = out_tokens;
-    j["finish_reason"] = finish_reason;
-    j["repeat_period"] = d.detect();
-    j["request"] = req_digest;
-    j["tail_text"] = d.text.size() > 8192 ? d.text.substr(d.text.size() - 8192) : d.text;
-    j["tail_tokens"] = d.toks.size() > 512
-        ? nlohmann::json(std::vector<int64_t>(d.toks.end() - 512, d.toks.end()))
-        : nlohmann::json(std::vector<int64_t>(d.toks.begin(), d.toks.end()));
-    std::FILE* f = std::fopen(d.path.c_str(), "a");
-    if (!f) return;
-    std::fputs(j.dump().c_str(), f);
-    std::fputc('\n', f);
-    std::fclose(f);
 }
 
 } // namespace
@@ -1359,15 +1328,6 @@ void OpenAiHttpServer::run() {
         const float temperature = json_float_or(body, "temperature", cfg_.default_temperature);
         const float top_p = json_float_or(body, "top_p", cfg_.default_top_p);
         const int top_k = json_int_or(body, "top_k", cfg_.default_top_k);
-        // OpenAI-style repetition penalties (applied to generated tokens only).
-        // A non-zero penalty disables speculative decoding for this request:
-        // the verify path compares the target against an un-penalised drafter and
-        // would no longer be lossless.
-        float repetition_penalty = json_float_or(body, "frequency_penalty", cfg_.default_frequency_penalty);
-        float presence_penalty = json_float_or(body, "presence_penalty", 0.0f);
-        repetition_penalty = std::clamp(repetition_penalty, -2.0f, 2.0f);
-        presence_penalty = std::clamp(presence_penalty, -2.0f, 2.0f);
-        const bool use_repetition_penalty = (repetition_penalty != 0.0f || presence_penalty != 0.0f);
         int max_tokens = cfg_.default_max_tokens;
         if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
             max_tokens = body["max_tokens"].get<int>();
@@ -1501,18 +1461,10 @@ void OpenAiHttpServer::run() {
         const int64_t created = static_cast<int64_t>(std::time(nullptr));
 
         if (!stream) {
-            auto dbg = std::make_shared<LoopDetector>();
-            {
-                const char* p = std::getenv("NEFON_DEBUG_LOOP");
-                if (p && *p) { dbg->enabled = true; dbg->path = p; }
-                const char* g = std::getenv("NEFON_LOOP_GUARD");
-                dbg->guard = cfg_.loop_guard || ((g && *g) ? (std::atoi(g) != 0) : dbg->enabled);
-            }
             const bool can_batch = (scheduler_ != nullptr) &&
                                    (engine_.max_batch_slots() > 1) &&
                                    !has_visuals &&
                                    forced_tool_ids.empty() &&
-                                   !use_repetition_penalty &&
                                    (think_limit(cfg_.think_budget, client_think, max_tokens) == 0) &&
                                    (static_cast<int>(prompt_ids.size()) + max_tokens + 16 <= engine_.slot_kv_cap());
             if (can_batch) {
@@ -1525,8 +1477,6 @@ void OpenAiHttpServer::run() {
                     job->sp.top_p = top_p;
                     job->sp.top_k = top_k;
                     job->sp.seed = seed;
-                    job->sp.frequency_penalty = repetition_penalty;
-                    job->sp.presence_penalty = presence_penalty;
                     job->max_tokens = max_tokens;
                     job->has_explicit_seed = has_explicit_seed;
                     job->is_anthropic = false;
@@ -1682,25 +1632,13 @@ void OpenAiHttpServer::run() {
                 sp.top_p = top_p;
                 sp.top_k = top_k;
                 sp.seed = seed;
-                sp.frequency_penalty = repetition_penalty;
-                sp.presence_penalty = presence_penalty;
-                if (use_repetition_penalty) engine_.reset_token_counts();
 
-                bool want_think_close = false;
                 auto emit_token = [&](int64_t tok_id) -> bool {
                     if (req.is_connection_closed()) { finish_reason = "stop"; return false; }
                     ++out_tokens;
                     telemetry_.add_output_tokens(1);
                     think.observe(tok_id);
                     force_tool.observe(tok_id);
-                    if (use_repetition_penalty) engine_.bump_token_count(static_cast<int>(tok_id));
-                    if (dbg && dbg->guard && think.in_think && dbg->dup_persisting(0.35)) {
-                        std::fprintf(stderr,
-                            "[Req #%llu] reasoning not converging (dup=%.2f) at out=%d -> closing reasoning\n",
-                            static_cast<unsigned long long>(rseq), dbg->dup_ratio(), out_tokens);
-                        dbg->clear_history();
-                        want_think_close = true;
-                    }
                     if (tok_.is_stop_token(tok_id)) {
                         finish_reason = "stop";
                         return false;
@@ -1743,8 +1681,7 @@ void OpenAiHttpServer::run() {
                     const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2() || !engine_.has_mtp())
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_window_capacity() - 1);
-                    const bool can_spec = !force_tool.active() && !use_repetition_penalty &&
-                        (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
+                    const bool can_spec = !force_tool.active() && (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, spec_room);
                         auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -1765,12 +1702,6 @@ void OpenAiHttpServer::run() {
                     }
                     if (cont && force_tool.due()) {
                         cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token);
-                    }
-                    if (cont && want_think_close) {
-                        want_think_close = false;
-                        cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
-                                                 force_tool.consume_for_think_close());
-                        spec.notify_phase_transition();
                     }
                     if (cont && think.due()) {
                         cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
@@ -1861,33 +1792,12 @@ void OpenAiHttpServer::run() {
         auto sp_visual_grids = std::make_shared<std::vector<VisualGrid>>(std::move(visual_grids));
         auto sp_visual_keys = std::make_shared<std::vector<VisualAttachmentKey>>(std::move(visual_keys));
         const bool has_visuals_stream = has_visuals;
-        // Repetition-loop guard + debug capture (NEFON_DEBUG_LOOP=<path> enables
-        // the capture; NEFON_LOOP_GUARD=1 arms the guard, default on when the
-        // capture is enabled).
-        auto dbg = std::make_shared<LoopDetector>();
-        {
-            const char* p = std::getenv("NEFON_DEBUG_LOOP");
-            if (p && *p) { dbg->enabled = true; dbg->path = p; }
-            const char* g = std::getenv("NEFON_LOOP_GUARD");
-            dbg->guard = cfg_.loop_guard || ((g && *g) ? (std::atoi(g) != 0) : dbg->enabled);
-        }
-        std::string dbg_request;
-        if (dbg->enabled) {
-            nlohmann::json d;
-            d["raw"] = body.dump().size() > 20000 ? body.dump().substr(0, 20000) : body.dump();
-            d["max_tokens"] = max_tokens;
-            d["temperature"] = temperature;
-            d["top_p"] = top_p;
-            d["top_k"] = top_k;
-            dbg_request = d.dump();
-        }
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
                 const bool can_batch = (scheduler_ != nullptr) &&
                                        (engine_.max_batch_slots() > 1) &&
                                        !has_visuals_stream &&
                                        sp_forced_ids->empty() &&
-                                       !use_repetition_penalty &&
                                        (think_limit(cfg_.think_budget, client_think, max_tokens) == 0) &&
                                        (static_cast<int>(sp_prompt->size()) + max_tokens + 16 <= engine_.slot_kv_cap());
                 if (can_batch) {
@@ -1904,8 +1814,6 @@ void OpenAiHttpServer::run() {
                         job->sp.top_p = top_p;
                         job->sp.top_k = top_k;
                         job->sp.seed = seed;
-                        job->sp.frequency_penalty = repetition_penalty;
-                        job->sp.presence_penalty = presence_penalty;
                         job->max_tokens = max_tokens;
                         job->has_explicit_seed = has_explicit_seed;
                         job->is_anthropic = false;
@@ -2094,15 +2002,6 @@ void OpenAiHttpServer::run() {
                             static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms,
                             spec_steps, m1_steps, batch_steps,
                             spec_steps > 0 ? double(spec_accepted) / spec_steps : 0.0, double(job->sp.temperature));
-                        if (dbg && dbg->enabled) {
-                            dump_loop_artifact(*dbg, static_cast<long long>(rseq), pids.size(), restored,
-                                              out_tokens, finish_reason, dbg_request);
-                            if (dbg->detect() > 0) {
-                                std::fprintf(stderr,
-                                    "[Req #%llu] REPETITION detected: period=%d tokens over the last %zu tokens\n",
-                                    static_cast<unsigned long long>(rseq), dbg->detect(), dbg->toks.size());
-                            }
-                        }
                     } catch (const RequestCancelled&) {
                         ++stats_.cancelled;
                         std::fprintf(stderr, "[Req #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
@@ -2221,11 +2120,7 @@ void OpenAiHttpServer::run() {
                     sp.top_p = top_p;
                     sp.top_k = top_k;
                     sp.seed = seed;
-                    sp.frequency_penalty = repetition_penalty;
-                    sp.presence_penalty = presence_penalty;
-                    if (use_repetition_penalty) engine_.reset_token_counts();
 
-                    bool want_think_close = false;
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) {
                             finish_reason = "stop";
@@ -2239,39 +2134,7 @@ void OpenAiHttpServer::run() {
                             finish_reason = "stop";
                             return false;
                         }
-                        if (use_repetition_penalty) engine_.bump_token_count(static_cast<int>(tok_id));
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
-                        if (dbg && (dbg->enabled || dbg->guard)) {
-                            dbg->add(tok_id, piece);
-                            if ((out_tokens & 255u) == 0) {
-                                const int loop_p = dbg->confirm();
-                                const double sem = dbg->semantic_repeat_ratio();
-                                if (sem >= 0.45 && out_tokens > 4096) {
-                                    std::fprintf(stderr,
-                                        "[Req #%llu] high n-gram repetition (%.2f of the tail) at out=%d\n",
-                                        static_cast<unsigned long long>(rseq), sem, out_tokens);
-                                }
-                                // Not converging: the model rewrites the same plan over and
-                                // over instead of reasoning forward.  Close the reasoning
-                                // phase so it can still produce the answer - do NOT cut the
-                                // thinking budget of a legitimately long reasoning pass.
-                                if (!loop_p && think.in_think && dbg->dup_persisting(0.35)) {
-                                    std::fprintf(stderr,
-                                        "[Req #%llu] reasoning not converging (dup=%.2f) at out=%d -> closing reasoning\n",
-                                        static_cast<unsigned long long>(rseq),
-                                        dbg->dup_ratio(), out_tokens);
-                                    dbg->clear_history();
-                                    want_think_close = true;
-                                }
-                                if (loop_p > 0) {
-                                    std::fprintf(stderr,
-                                        "[Req #%llu] loop guard: period=%d tokens, stopping at out=%d\n",
-                                        static_cast<unsigned long long>(rseq), loop_p, out_tokens);
-                                    finish_reason = "stop";
-                                    return false;
-                                }
-                            }
-                        }
                         if (!piece.empty()) {
                             auto [dr, dc] = splitter.feed(piece);
                             if (!dr.empty()) {
@@ -2323,8 +2186,7 @@ void OpenAiHttpServer::run() {
                         const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2() || !engine_.has_mtp())
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_window_capacity() - 1);
-                        const bool can_spec = !force_tool.active() && !use_repetition_penalty &&
-                        (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
+                        const bool can_spec = !force_tool.active() && (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, spec_room);
                             auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -2347,13 +2209,6 @@ void OpenAiHttpServer::run() {
                         }
                         if (cont && force_tool.due()) {
                             cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
-                            flush_sse();
-                        }
-                        if (cont && want_think_close) {
-                            want_think_close = false;
-                            cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
-                                                     force_tool.consume_for_think_close());
-                            spec.notify_phase_transition();
                             flush_sse();
                         }
                         if (cont && think.due()) {
@@ -2435,15 +2290,6 @@ void OpenAiHttpServer::run() {
                         spec.total_spec_steps > 0 ? double(spec.total_accepted) / spec.total_spec_steps : 0.0,
                         double(sp.temperature));
                 if (has_visuals) std::fprintf(stderr, "[Req #%llu] visual: decode+embed %.0fms\n", static_cast<unsigned long long>(rseq), visual_ms);
-                if (dbg && dbg->enabled) {
-                    dump_loop_artifact(*dbg, static_cast<long long>(rseq), pids.size(), restored,
-                                      out_tokens, finish_reason, dbg_request);
-                    if (dbg->detect() > 0) {
-                        std::fprintf(stderr,
-                            "[Req #%llu] REPETITION detected: period=%d tokens over the last %zu tokens\n",
-                            static_cast<unsigned long long>(rseq), dbg->detect(), dbg->toks.size());
-                    }
-                }
                 } catch (const RequestCancelled&) {
                     ++stats_.cancelled;
                     std::fprintf(stderr, "[Req #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
@@ -2514,14 +2360,6 @@ void OpenAiHttpServer::run() {
         const float temperature = json_float_or(body, "temperature", cfg_.default_temperature);
         const float top_p = json_float_or(body, "top_p", cfg_.default_top_p);
         const int top_k = json_int_or(body, "top_k", cfg_.default_top_k);
-        // OpenAI-style repetition penalties (generated tokens only).  A non-zero
-        // penalty disables speculation for this request (the verify path is only
-        // lossless when target and drafter share the same distribution).
-        float repetition_penalty = json_float_or(body, "frequency_penalty", cfg_.default_frequency_penalty);
-        float presence_penalty = json_float_or(body, "presence_penalty", 0.0f);
-        repetition_penalty = std::clamp(repetition_penalty, -2.0f, 2.0f);
-        presence_penalty = std::clamp(presence_penalty, -2.0f, 2.0f);
-        const bool use_repetition_penalty = (repetition_penalty != 0.0f || presence_penalty != 0.0f);
         int max_tokens = cfg_.default_max_tokens;
         if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
             max_tokens = body["max_tokens"].get<int>();
@@ -2663,9 +2501,6 @@ void OpenAiHttpServer::run() {
                 sp.top_p = top_p;
                 sp.top_k = top_k;
                 sp.seed = seed;
-                sp.frequency_penalty = repetition_penalty;
-                sp.presence_penalty = presence_penalty;
-                if (use_repetition_penalty) engine_.reset_token_counts();
 
                 auto emit_token = [&](int64_t tok_id) -> bool {
                     if (req.is_connection_closed()) { stop_reason = "end_turn"; return false; }
@@ -2673,7 +2508,6 @@ void OpenAiHttpServer::run() {
                     telemetry_.add_output_tokens(1);
                     think.observe(tok_id);
                     force_tool.observe(tok_id);
-                    if (use_repetition_penalty) engine_.bump_token_count(static_cast<int>(tok_id));
                     if (tok_.is_stop_token(tok_id)) {
                         stop_reason = "end_turn";
                         return false;
@@ -2710,8 +2544,7 @@ void OpenAiHttpServer::run() {
                     const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2() || !engine_.has_mtp())
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_window_capacity() - 1);
-                    const bool can_spec = !force_tool.active() && !use_repetition_penalty &&
-                        (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
+                    const bool can_spec = !force_tool.active() && (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, spec_room);
                         auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -3013,9 +2846,6 @@ void OpenAiHttpServer::run() {
                     sp.top_p = top_p;
                     sp.top_k = top_k;
                     sp.seed = seed;
-                    sp.frequency_penalty = repetition_penalty;
-                    sp.presence_penalty = presence_penalty;
-                    if (use_repetition_penalty) engine_.reset_token_counts();
 
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) { stop_reason = "end_turn"; return false; }
@@ -3023,7 +2853,6 @@ void OpenAiHttpServer::run() {
                         telemetry_.add_output_tokens(1);
                         think.observe(tok_id);
                         force_tool.observe(tok_id);
-                        if (use_repetition_penalty) engine_.bump_token_count(static_cast<int>(tok_id));
                         if (tok_.is_stop_token(tok_id)) { stop_reason = "end_turn"; return false; }
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (!piece.empty()) {
@@ -3068,8 +2897,7 @@ void OpenAiHttpServer::run() {
                         const int spec_room = (engine_.has_dflash2() || engine_.has_dfly2() || !engine_.has_mtp())
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_window_capacity() - 1);
-                        const bool can_spec = !force_tool.active() && !use_repetition_penalty &&
-                        (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
+                        const bool can_spec = !force_tool.active() && (spec.use_spec || (!engine_.has_spec_drafter() && engine_.has_ngram_lookup_match(pending))) && (spec_room >= 1);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, spec_room);
                             auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);

@@ -299,8 +299,6 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--think-budget") opt.scfg.think_budget = std::stoi(next());
         else if (a == "--think-budget-from-effort") opt.scfg.think_budget_from_effort = true;
-        else if (a == "--loop-guard") opt.scfg.loop_guard = (std::stoi(next()) != 0);
-        else if (a == "--default-frequency-penalty") opt.scfg.default_frequency_penalty = std::stof(next());
         else if (a == "--no-vision") opt.scfg.vision_enabled = false;
         else if (a == "--vision-max-attachments") {
             int n = std::stoi(next());
@@ -380,7 +378,6 @@ inline void print_serve_usage() {
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
-                "        [--loop-guard 0|1] [--default-frequency-penalty <f>]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 64] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"

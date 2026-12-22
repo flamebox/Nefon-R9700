@@ -315,6 +315,12 @@ This engine builds on and references the work of the following projects, papers,
   - [PCRE2](https://github.com/PCRE2Project/pcre2) (`libpcre2-8`, linked dynamically for UTF-8 pre-tokenization)
 - **Model Weights** — Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw target build published at [hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw](https://huggingface.co/hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-EXL3-4.08bpw).
 
+## Documentation & Operations Guides
+
+- [Recipes & Presets](docs/RECIPES.md) — ready-to-run `--preset`, `--save-preset`, `--config`, and 3-tier memory offload recipes.
+- [Client Integration](docs/CLIENTS.md) — OpenAI, Anthropic Messages, Continue, OpenCode, and `smoke_clients.py`.
+- [Troubleshooting](docs/TROUBLESHOOTING.md) — `--doctor`, `--dry-run`, `--inspect-model`, OOM/KV-cache diagnostics, and `systemd` service setup.
+
 ## License
 
 MIT — see root [LICENSE](../LICENSE). Vendored headers in `third_party/` retain their original MIT licenses. No model weights or adapter binaries are included in this repository.

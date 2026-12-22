@@ -12,6 +12,17 @@
 using namespace hf;
 using namespace hf::ggml_q;
 
+__global__ void bench_raw_u4_read_kernel(const uint4* __restrict__ src, uint32_t* __restrict__ sink, size_t n_u4) {
+    size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    uint32_t acc = 0;
+    for (; idx < n_u4; idx += stride) {
+        const uint4 v = src[idx];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if ((threadIdx.x & 31) == 0 && acc == 0xDEADBEEFu) sink[blockIdx.x] = acc;
+}
+
 static uint16_t f32_to_fp16_bits(float v) {
     __half h = __float2half(v);
     uint16_t b;
@@ -614,6 +625,418 @@ int main() {
                 return 1;
             }
             (void)cudaFree(dw); (void)cudaFree(dx); (void)cudaFree(dy); (void)cudaFree(darg);
+        }
+    }
+
+    // Parity test for Q4K_T32 (repack_t32, linear_q8_in, quad_q8_in, gate_up_silu_q8_in) vs Q4_K q8_in
+    if (has_fused_moe_wmma()) {
+        const int M = 16, K = 512, N0 = 128, N1 = 128, N2 = 64, N3 = 64;
+        auto make_q4k_host = [&](int N) {
+            const size_t rb = size_t(K / 256) * 144ULL;
+            const size_t bytes = size_t(N) * rb;
+            std::vector<uint8_t> buf(bytes);
+            std::mt19937 rng(12345 + N);
+            for (size_t i = 0; i < bytes; ++i) buf[i] = uint8_t(rng() & 0xFFu);
+            for (int r = 0; r < N; ++r) {
+                for (int sb = 0; sb < K / 256; ++sb) {
+                    uint8_t* blk = buf.data() + size_t(r) * rb + size_t(sb) * 144;
+                    // Valid small fp16 d=0.25 (0x3400), dmin=0.125 (0x3000)
+                    blk[0] = 0x00; blk[1] = 0x34;
+                    blk[2] = 0x00; blk[3] = 0x30;
+                }
+            }
+            return buf;
+        };
+        auto h_w0 = make_q4k_host(N0), h_w1 = make_q4k_host(N1), h_w2 = make_q4k_host(N2), h_w3 = make_q4k_host(N3);
+        const int ng = K >> 5, ng_out = N0 >> 5;
+        std::vector<int8_t> h_xi8(size_t(M) * K);
+        std::vector<float> h_xs(size_t(M) * ng), h_xsum(size_t(M) * ng);
+        std::mt19937 rng_x(777);
+        for (int m = 0; m < M; ++m) {
+            for (int g = 0; g < ng; ++g) {
+                float xs = 0.02f + 0.005f * float((m + g) % 5);
+                int s = 0;
+                for (int k = 0; k < 32; ++k) {
+                    int8_t q = int8_t(int(rng_x() % 121) - 60);
+                    h_xi8[size_t(m) * K + g * 32 + k] = q;
+                    s += int(q);
+                }
+                h_xs[size_t(m) * ng + g] = xs;
+                h_xsum[size_t(m) * ng + g] = float(s) * xs;
+            }
+        }
+        int8_t *d_xi8 = nullptr, *d_oi8_ref = nullptr, *d_oi8_t32 = nullptr;
+        float *d_xs = nullptr, *d_xsum = nullptr;
+        float *d_os_ref = nullptr, *d_osum_ref = nullptr, *d_os_t32 = nullptr, *d_osum_t32 = nullptr;
+        void *dw0 = nullptr, *dw1 = nullptr, *dw2 = nullptr, *dw3 = nullptr;
+        void *dt0 = nullptr, *dt1 = nullptr, *dt2 = nullptr, *dt3 = nullptr;
+        float *dy0_r = nullptr, *dy1_r = nullptr, *dy2_r = nullptr, *dy3_r = nullptr;
+        float *dy0_t = nullptr, *dy1_t = nullptr, *dy2_t = nullptr, *dy3_t = nullptr;
+
+        HF_CUDA_CHECK(cudaMalloc(&d_xi8, h_xi8.size()));
+        HF_CUDA_CHECK(cudaMalloc(&d_xs, h_xs.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_xsum, h_xsum.size() * sizeof(float)));
+        HF_CUDA_CHECK(cudaMemcpy(d_xi8, h_xi8.data(), h_xi8.size(), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_xs, h_xs.data(), h_xs.size() * sizeof(float), cudaMemcpyHostToDevice));
+        HF_CUDA_CHECK(cudaMemcpy(d_xsum, h_xsum.data(), h_xsum.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        auto alloc_w = [&](const std::vector<uint8_t>& hw, void*& dw, void*& dt, int N) {
+            HF_CUDA_CHECK(cudaMalloc(&dw, hw.size()));
+            HF_CUDA_CHECK(cudaMalloc(&dt, hw.size()));
+            HF_CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice));
+            if (!launch_ggml_q4k_repack_t32(dw, dt, N, K, nullptr)) {
+                std::fprintf(stderr, "FAIL repack_t32\n"); std::exit(1);
+            }
+        };
+        alloc_w(h_w0, dw0, dt0, N0); alloc_w(h_w1, dw1, dt1, N1);
+        alloc_w(h_w2, dw2, dt2, N2); alloc_w(h_w3, dw3, dt3, N3);
+
+        HF_CUDA_CHECK(cudaMalloc(&dy0_r, size_t(M) * N0 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy1_r, size_t(M) * N1 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy2_r, size_t(M) * N2 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy3_r, size_t(M) * N3 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy0_t, size_t(M) * N0 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy1_t, size_t(M) * N1 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy2_t, size_t(M) * N2 * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&dy3_t, size_t(M) * N3 * sizeof(float)));
+
+        bool ok_r = launch_ggml_q4k_quad_q8_in(dw0, dw1, dw2, dw3, d_xi8, d_xs, d_xsum,
+                                               dy0_r, dy1_r, dy2_r, dy3_r, M, N0, N1, N2, N3, K, nullptr);
+        bool ok_t = launch_ggml_q4k_t32_quad_q8_in(dt0, dt1, dt2, dt3, d_xi8, d_xs, d_xsum,
+                                                   dy0_t, dy1_t, dy2_t, dy3_t, M, N0, N1, N2, N3, K, nullptr);
+        bool ok_l = launch_ggml_q4k_t32_linear_q8_in(dt0, d_xi8, d_xs, d_xsum, dy0_t, M, N0, K, nullptr);
+        if (!ok_r || !ok_t || !ok_l) {
+            std::fprintf(stderr, "FAIL launching Q4K_T32 quad/linear\n");
+            return 1;
+        }
+        auto check_vec = [&](const char* lbl, float* dr, float* dt, int N) {
+            std::vector<float> hr(size_t(M) * N), ht(size_t(M) * N);
+            HF_CUDA_CHECK(cudaMemcpy(hr.data(), dr, hr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(ht.data(), dt, ht.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            float md = 0.0f;
+            for (size_t i = 0; i < hr.size(); ++i) md = std::max(md, std::fabs(hr[i] - ht[i]));
+            std::printf("  Q4K_T32 %s (M=%d N=%d K=%d): max_diff=%.2e\n", lbl, M, N, K, md);
+            if (md > 1e-4f) { std::fprintf(stderr, "FAIL Q4K_T32 %s parity!\n", lbl); std::exit(1); }
+        };
+        check_vec("quad[0]/linear", dy0_r, dy0_t, N0);
+        check_vec("quad[1]", dy1_r, dy1_t, N1);
+        check_vec("quad[2]", dy2_r, dy2_t, N2);
+        check_vec("quad[3]", dy3_r, dy3_t, N3);
+
+        {
+            const int Mb = 32;
+            std::vector<float> hx(size_t(Mb) * K), hy_r(size_t(Mb) * N0), hy_t(size_t(Mb) * N0);
+            for (size_t i = 0; i < hx.size(); ++i) hx[i] = float(int(rng_x() % 21) - 10) * 0.1f;
+            float *dxb = nullptr, *dyr = nullptr, *dyt = nullptr;
+            __nv_bfloat16 *dx_bf = nullptr, *dw_bf_s = nullptr, *dy_bf_s = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dxb, hx.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dyr, hy_r.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dyt, hy_t.size() * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dx_bf, size_t(Mb) * K * sizeof(__nv_bfloat16)));
+            HF_CUDA_CHECK(cudaMalloc(&dw_bf_s, size_t(N0) * K * sizeof(__nv_bfloat16)));
+            HF_CUDA_CHECK(cudaMalloc(&dy_bf_s, size_t(Mb) * N0 * sizeof(__nv_bfloat16)));
+            HF_CUDA_CHECK(cudaMemcpy(dxb, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+            launch_f32_to_bf16(dxb, dx_bf, size_t(Mb) * K, nullptr);
+            launch_ggml_linear_bf16_in(uint32_t(GgmlType::Q4_K), dw0, dx_bf, dyr, Mb, N0, K, dw_bf_s, size_t(N0) * K, dy_bf_s, cublas, nullptr);
+            launch_ggml_q4k_t32_linear_bf16_in(dt0, dx_bf, dyt, Mb, N0, K, dw_bf_s, size_t(N0) * K, dy_bf_s, cublas, nullptr);
+            HF_CUDA_CHECK(cudaMemcpy(hy_r.data(), dyr, hy_r.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(hy_t.data(), dyt, hy_t.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            float mdb = 0.0f, mref = 1.0f;
+            for (size_t i = 0; i < hy_r.size(); ++i) {
+                mdb = std::max(mdb, std::fabs(hy_r[i] - hy_t[i]));
+                mref = std::max(mref, std::fabs(hy_r[i]));
+            }
+            std::printf("  Q4K_T32 linear_bf16_in (M=%d N=%d K=%d): max_diff=%.2e rel=%.2e\n", Mb, N0, K, mdb, mdb / mref);
+            if (mdb / mref > 1e-2f) { std::fprintf(stderr, "FAIL Q4K_T32 linear_bf16_in!\n"); return 1; }
+            (void)cudaFree(dxb); (void)cudaFree(dyr); (void)cudaFree(dyt);
+            (void)cudaFree(dx_bf); (void)cudaFree(dw_bf_s); (void)cudaFree(dy_bf_s);
+        }
+
+        HF_CUDA_CHECK(cudaMalloc(&d_oi8_ref, size_t(M) * N0));
+        HF_CUDA_CHECK(cudaMalloc(&d_oi8_t32, size_t(M) * N0));
+        HF_CUDA_CHECK(cudaMalloc(&d_os_ref, size_t(M) * ng_out * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_osum_ref, size_t(M) * ng_out * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_os_t32, size_t(M) * ng_out * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&d_osum_t32, size_t(M) * ng_out * sizeof(float)));
+        bool ok_gu_r = launch_ggml_q4k_gate_up_silu_q8_in(dw0, dw1, d_xi8, d_xs, d_xsum,
+                                                         d_oi8_ref, d_os_ref, d_osum_ref, M, N0, K, nullptr);
+        bool ok_gu_t = launch_ggml_q4k_t32_gate_up_silu_q8_in(dt0, dt1, d_xi8, d_xs, d_xsum,
+                                                             d_oi8_t32, d_os_t32, d_osum_t32, M, N0, K, nullptr);
+        if (!ok_gu_r || !ok_gu_t) {
+            std::fprintf(stderr, "FAIL launching Q4K_T32 gate_up_silu\n");
+            return 1;
+        }
+        std::vector<int8_t> ho_r(size_t(M) * N0), ho_t(size_t(M) * N0);
+        HF_CUDA_CHECK(cudaMemcpy(ho_r.data(), d_oi8_ref, ho_r.size(), cudaMemcpyDeviceToHost));
+        HF_CUDA_CHECK(cudaMemcpy(ho_t.data(), d_oi8_t32, ho_t.size(), cudaMemcpyDeviceToHost));
+        int max_idiff = 0;
+        for (size_t i = 0; i < ho_r.size(); ++i) max_idiff = std::max(max_idiff, std::abs(int(ho_r[i]) - int(ho_t[i])));
+        std::printf("  Q4K_T32 gate_up_silu_q8_in (M=%d N=%d K=%d): max_i8_diff=%d\n", M, N0, K, max_idiff);
+        if (max_idiff > 1) { std::fprintf(stderr, "FAIL Q4K_T32 gate_up_silu parity!\n"); return 1; }
+
+        // Parity check for Q4K_T16 quad + gate_up_silu
+        {
+            void *dt16_0 = nullptr, *dt16_1 = nullptr, *dt16_2 = nullptr, *dt16_3 = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dt16_0, h_w0.size()));
+            HF_CUDA_CHECK(cudaMalloc(&dt16_1, h_w1.size()));
+            HF_CUDA_CHECK(cudaMalloc(&dt16_2, h_w2.size()));
+            HF_CUDA_CHECK(cudaMalloc(&dt16_3, h_w3.size()));
+            launch_ggml_q4k_repack_t16(dw0, dt16_0, N0, K, nullptr);
+            launch_ggml_q4k_repack_t16(dw1, dt16_1, N1, K, nullptr);
+            launch_ggml_q4k_repack_t16(dw2, dt16_2, N2, K, nullptr);
+            launch_ggml_q4k_repack_t16(dw3, dt16_3, N3, K, nullptr);
+            launch_ggml_q4k_t16_quad_q8_in(dt16_0, dt16_1, dt16_2, dt16_3, d_xi8, d_xs, d_xsum,
+                                           dy0_t, dy1_t, dy2_t, dy3_t, M, N0, N1, N2, N3, K, nullptr);
+            check_vec("T16_quad[0]", dy0_r, dy0_t, N0);
+            check_vec("T16_quad[1]", dy1_r, dy1_t, N1);
+            check_vec("T16_quad[2]", dy2_r, dy2_t, N2);
+            check_vec("T16_quad[3]", dy3_r, dy3_t, N3);
+            launch_ggml_q4k_t16_gate_up_silu_q8_in(dt16_0, dt16_1, d_xi8, d_xs, d_xsum,
+                                                   d_oi8_t32, d_os_t32, d_osum_t32, M, N0, K, nullptr);
+            HF_CUDA_CHECK(cudaMemcpy(ho_r.data(), d_oi8_ref, ho_r.size(), cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(ho_t.data(), d_oi8_t32, ho_t.size(), cudaMemcpyDeviceToHost));
+            int md16 = 0;
+            for (size_t i = 0; i < ho_r.size(); ++i) md16 = std::max(md16, std::abs(int(ho_r[i]) - int(ho_t[i])));
+            std::printf("  Q4K_T16 gate_up_silu_q8_in: max_i8_diff=%d\n", md16);
+            if (md16 > 1) { std::fprintf(stderr, "FAIL Q4K_T16 gate_up_silu!\n"); return 1; }
+            // Also test M=1 and multi-tile linear_bf16_in (n0 > 0)
+            launch_ggml_q4k_t16_linear_q8_in(dt16_0, d_xi8, d_xs, d_xsum, dy0_t, 1, N0, K, nullptr);
+            {
+                std::vector<float> hr1(N0), ht1(N0);
+                HF_CUDA_CHECK(cudaMemcpy(hr1.data(), dy0_r, N0 * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(ht1.data(), dy0_t, N0 * sizeof(float), cudaMemcpyDeviceToHost));
+                float md1 = 0.0f;
+                for (int i = 0; i < N0; ++i) md1 = std::max(md1, std::fabs(hr1[i] - ht1[i]));
+                std::printf("  Q4K_T16 M=1 (N=%d K=%d): max_diff=%.2e\n", N0, K, md1);
+                if (md1 > 1e-4f) { std::fprintf(stderr, "FAIL Q4K_T16 M=1!\n"); return 1; }
+            }
+            {
+                const int Mb = 32;
+                std::vector<float> hx(size_t(Mb) * K), hy_r(size_t(Mb) * N0), hy_t(size_t(Mb) * N0);
+                for (size_t i = 0; i < hx.size(); ++i) hx[i] = float(int(rng_x() % 21) - 10) * 0.1f;
+                float *dxb = nullptr, *dyr = nullptr, *dyt = nullptr;
+                __nv_bfloat16 *dx_bf = nullptr, *dw_bf_s = nullptr, *dy_bf_s = nullptr;
+                HF_CUDA_CHECK(cudaMalloc(&dxb, hx.size() * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dyr, hy_r.size() * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dyt, hy_t.size() * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&dx_bf, size_t(Mb) * K * sizeof(__nv_bfloat16)));
+                HF_CUDA_CHECK(cudaMalloc(&dw_bf_s, size_t(64) * K * sizeof(__nv_bfloat16)));
+                HF_CUDA_CHECK(cudaMalloc(&dy_bf_s, size_t(Mb) * N0 * sizeof(__nv_bfloat16)));
+                HF_CUDA_CHECK(cudaMemcpy(dxb, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+                launch_f32_to_bf16(dxb, dx_bf, size_t(Mb) * K, nullptr);
+                launch_ggml_linear_bf16_in(uint32_t(GgmlType::Q4_K), dw0, dx_bf, dyr, Mb, N0, K, dw_bf_s, size_t(64) * K, dy_bf_s, cublas, nullptr);
+                launch_ggml_q4k_t16_linear_bf16_in(dt16_0, dx_bf, dyt, Mb, N0, K, dw_bf_s, size_t(64) * K, dy_bf_s, cublas, nullptr);
+                HF_CUDA_CHECK(cudaMemcpy(hy_r.data(), dyr, hy_r.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hy_t.data(), dyt, hy_t.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                float mdb = 0.0f, mref = 1.0f;
+                for (size_t i = 0; i < hy_r.size(); ++i) {
+                    mdb = std::max(mdb, std::fabs(hy_r[i] - hy_t[i]));
+                    mref = std::max(mref, std::fabs(hy_r[i]));
+                }
+                std::printf("  Q4K_T16 linear_bf16_in multi-tile (M=%d N=%d K=%d): rel=%.2e\n", Mb, N0, K, mdb / mref);
+                if (mdb / mref > 1e-2f) { std::fprintf(stderr, "FAIL Q4K_T16 linear_bf16_in!\n"); return 1; }
+                (void)cudaFree(dxb); (void)cudaFree(dyr); (void)cudaFree(dyt);
+                (void)cudaFree(dx_bf); (void)cudaFree(dw_bf_s); (void)cudaFree(dy_bf_s);
+            }
+            (void)cudaFree(dt16_0); (void)cudaFree(dt16_1); (void)cudaFree(dt16_2); (void)cudaFree(dt16_3);
+        }
+
+        (void)cudaFree(d_xi8); (void)cudaFree(d_xs); (void)cudaFree(d_xsum);
+        (void)cudaFree(dw0); (void)cudaFree(dw1); (void)cudaFree(dw2); (void)cudaFree(dw3);
+        (void)cudaFree(dt0); (void)cudaFree(dt1); (void)cudaFree(dt2); (void)cudaFree(dt3);
+        (void)cudaFree(dy0_r); (void)cudaFree(dy1_r); (void)cudaFree(dy2_r); (void)cudaFree(dy3_r);
+        (void)cudaFree(dy0_t); (void)cudaFree(dy1_t); (void)cudaFree(dy2_t); (void)cudaFree(dy3_t);
+        (void)cudaFree(d_oi8_ref); (void)cudaFree(d_oi8_t32);
+        (void)cudaFree(d_os_ref); (void)cudaFree(d_osum_ref);
+        (void)cudaFree(d_os_t32); (void)cudaFree(d_osum_t32);
+
+        // Microbenchmark Q4_K vs Q4K_T16 (BN=64, 256T) at Muse-Glimmer FFN shape (M=16, N=19968, K=6656)
+        {
+            const int Mb = 16, Nb = 19968, Kb = 6656;
+            const size_t w_bytes = size_t(Nb) * size_t(Kb >> 8) * 144ULL;
+            void *dw_q4k = nullptr, *dw_t16 = nullptr;
+            int8_t* dxb_i8 = nullptr;
+            float *dxb_s = nullptr, *dxb_sum = nullptr, *dyb = nullptr;
+            HF_CUDA_CHECK(cudaMalloc(&dw_q4k, w_bytes));
+            HF_CUDA_CHECK(cudaMalloc(&dw_t16, w_bytes));
+            HF_CUDA_CHECK(cudaMalloc(&dxb_i8, size_t(Mb) * Kb));
+            HF_CUDA_CHECK(cudaMalloc(&dxb_s, size_t(Mb) * (Kb >> 5) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dxb_sum, size_t(Mb) * (Kb >> 5) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&dyb, size_t(Mb) * Nb * sizeof(float)));
+            HF_CUDA_CHECK(cudaMemset(dw_q4k, 0x11, w_bytes));
+            HF_CUDA_CHECK(cudaMemset(dxb_i8, 1, size_t(Mb) * Kb));
+            launch_ggml_q4k_repack_t16(dw_q4k, dw_t16, Nb, Kb, nullptr);
+            HF_CUDA_CHECK(cudaDeviceSynchronize());
+
+            auto bench_fn = [&](const char* name, auto fn) {
+                for (int i = 0; i < 5; ++i) fn();
+                cudaEvent_t e0, e1;
+                HF_CUDA_CHECK(cudaEventCreate(&e0)); HF_CUDA_CHECK(cudaEventCreate(&e1));
+                HF_CUDA_CHECK(cudaEventRecord(e0));
+                for (int i = 0; i < 52; ++i) fn();
+                HF_CUDA_CHECK(cudaEventRecord(e1));
+                HF_CUDA_CHECK(cudaEventSynchronize(e1));
+                float ms = 0.0f;
+                HF_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+                const double gb = (52.0 * double(w_bytes)) / 1e9;
+                std::printf("  BENCH %-12s (52x M=16 N=%d K=%d): %.2f ms (%.1f GB/s)\n",
+                            name, Nb, Kb, ms, gb / (ms * 1e-3));
+                HF_CUDA_CHECK(cudaEventDestroy(e0)); HF_CUDA_CHECK(cudaEventDestroy(e1));
+            };
+            bench_fn("Q4_K_q8in", [&]() {
+                launch_ggml_q4k_linear_q8_in(dw_q4k, dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr);
+            });
+            bench_fn("Q4K_T16_BN64", [&]() {
+                launch_ggml_q4k_t16_linear_q8_in(dw_t16, dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr);
+            });
+            // Verify parity at N=19968, K=6656!
+            {
+                std::vector<float> hy_q(size_t(Mb) * Nb), hy_t(size_t(Mb) * Nb);
+                launch_ggml_q4k_linear_q8_in(dw_q4k, dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr);
+                HF_CUDA_CHECK(cudaMemcpy(hy_q.data(), dyb, hy_q.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                launch_ggml_q4k_t16_linear_q8_in(dw_t16, dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr);
+                HF_CUDA_CHECK(cudaMemcpy(hy_t.data(), dyb, hy_t.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                float md = 0.0f;
+                for (size_t i = 0; i < hy_q.size(); ++i) md = std::max(md, std::fabs(hy_q[i] - hy_t[i]));
+                std::printf("  PARITY Q4K_T16 (M=%d N=%d K=%d): max_diff=%.2e\n", Mb, Nb, Kb, md);
+            }
+            bench_fn("Q4_K_wo", [&]() {
+                launch_ggml_q4k_linear_q8_in(dw_q4k, dxb_i8, dxb_s, dxb_sum, dyb, Mb, 6656, 4096, nullptr);
+            });
+            bench_fn("Q4K_T16_wo", [&]() {
+                launch_ggml_q4k_t16_linear_q8_in(dw_t16, dxb_i8, dxb_s, dxb_sum, dyb, Mb, 6656, 4096, nullptr);
+            });
+            if (std::getenv("NEFON_BENCH_COLD") != nullptr) {
+                const int n_cold = 8; // 8 * 74.76 MB = 598 MB >> 96 MB Infinity Cache
+                std::vector<void*> cold_q(n_cold), cold_t(n_cold);
+                for (int i = 0; i < n_cold; ++i) {
+                    HF_CUDA_CHECK(cudaMalloc(&cold_q[i], w_bytes));
+                    HF_CUDA_CHECK(cudaMalloc(&cold_t[i], w_bytes));
+                    HF_CUDA_CHECK(cudaMemset(cold_q[i], 0x11 + i, w_bytes));
+                    launch_ggml_q4k_repack_t16(cold_q[i], cold_t[i], Nb, Kb, nullptr);
+                }
+                HF_CUDA_CHECK(cudaDeviceSynchronize());
+                auto bench_cold = [&](const char* cname, auto fn) {
+                    for (int i = 0; i < n_cold; ++i) fn(i);
+                    cudaEvent_t e0, e1;
+                    HF_CUDA_CHECK(cudaEventCreate(&e0)); HF_CUDA_CHECK(cudaEventCreate(&e1));
+                    HF_CUDA_CHECK(cudaEventRecord(e0));
+                    for (int r = 0; r < 52; ++r) fn(r % n_cold);
+                    HF_CUDA_CHECK(cudaEventRecord(e1));
+                    HF_CUDA_CHECK(cudaEventSynchronize(e1));
+                    float ms = 0.0f;
+                    HF_CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+                    const double gb = (52.0 * double(w_bytes)) / 1e9;
+                    std::printf("  COLD  %-12s (52x M=16 N=%d K=%d): %.2f ms (%.1f GB/s)\n",
+                                cname, Nb, Kb, ms, gb / (ms * 1e-3));
+                    HF_CUDA_CHECK(cudaEventDestroy(e0)); HF_CUDA_CHECK(cudaEventDestroy(e1));
+                };
+                bench_cold("Q4_K_q8in", [&](int idx) {
+                    launch_ggml_q4k_linear_q8_in(cold_q[idx], dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr);
+                });
+                bench_cold("Q4K_T16_BN32", [&](int idx) {
+                    launch_ggml_q4k_t16_linear_q8_in(cold_t[idx], dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr, false);
+                });
+                // Repack cold_t with kmaj=true (1024-row bands) and verify parity + cold bandwidth
+                for (int i = 0; i < n_cold; ++i) {
+                    launch_ggml_q4k_repack_t16(cold_q[i], cold_t[i], Nb, Kb, nullptr, true);
+                }
+                HF_CUDA_CHECK(cudaDeviceSynchronize());
+                {
+                    std::vector<float> hy_q(size_t(Mb) * Nb), hy_k(size_t(Mb) * Nb);
+                    launch_ggml_q4k_linear_q8_in(cold_q[0], dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr);
+                    HF_CUDA_CHECK(cudaMemcpy(hy_q.data(), dyb, hy_q.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    launch_ggml_q4k_t16_linear_q8_in(cold_t[0], dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr, true);
+                    HF_CUDA_CHECK(cudaMemcpy(hy_k.data(), dyb, hy_k.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    float md = 0.0f;
+                    for (size_t i = 0; i < hy_q.size(); ++i) md = std::max(md, std::fabs(hy_q[i] - hy_k[i]));
+                    std::printf("  PARITY T16_KMAJ (M=%d N=%d K=%d): max_diff=%.2e\n", Mb, Nb, Kb, md);
+                    if (md > 1e-3f) { std::fprintf(stderr, "FAIL T16_KMAJ!\n"); return 1; }
+                }
+                {
+                    std::vector<float> hy_q1(Nb), hy_k1(Nb);
+                    launch_ggml_q4k_linear_q8_in(cold_q[0], dxb_i8, dxb_s, dxb_sum, dyb, 1, Nb, Kb, nullptr);
+                    HF_CUDA_CHECK(cudaMemcpy(hy_q1.data(), dyb, hy_q1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    launch_ggml_q4k_t16_linear_q8_in(cold_t[0], dxb_i8, dxb_s, dxb_sum, dyb, 1, Nb, Kb, nullptr, true);
+                    HF_CUDA_CHECK(cudaMemcpy(hy_k1.data(), dyb, hy_k1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    float md1 = 0.0f;
+                    for (size_t i = 0; i < hy_q1.size(); ++i) md1 = std::max(md1, std::fabs(hy_q1[i] - hy_k1[i]));
+                    std::printf("  PARITY T16_KMAJ (M=1 N=%d K=%d): max_diff=%.2e\n", Nb, Kb, md1);
+                    if (md1 > 1e-3f) { std::fprintf(stderr, "FAIL T16_KMAJ M=1!\n"); return 1; }
+                }
+                bench_cold("T16_KMAJ_1024", [&](int idx) {
+                    launch_ggml_q4k_t16_linear_q8_in(cold_t[idx], dxb_i8, dxb_s, dxb_sum, dyb, Mb, Nb, Kb, nullptr, true);
+                });
+                bench_cold("T16_M8_KMAJ", [&](int idx) {
+                    launch_ggml_q4k_t16_linear_q8_in(cold_t[idx], dxb_i8, dxb_s, dxb_sum, dyb, 8, Nb, Kb, nullptr, true);
+                });
+                int8_t* d_gus_i8 = nullptr;
+                float *d_gus_s = nullptr, *d_gus_sum = nullptr;
+                HF_CUDA_CHECK(cudaMalloc(&d_gus_i8, size_t(Mb) * Nb));
+                HF_CUDA_CHECK(cudaMalloc(&d_gus_s, size_t(Mb) * (Nb >> 5) * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&d_gus_sum, size_t(Mb) * (Nb >> 5) * sizeof(float)));
+                {
+                    std::vector<int8_t> h_ref(size_t(8) * Nb), h_got(size_t(8) * Nb);
+                    launch_ggml_q4k_gate_up_silu_q8_in(cold_q[0], cold_q[1], dxb_i8, dxb_s, dxb_sum,
+                                                       d_gus_i8, d_gus_s, d_gus_sum, 8, Nb, Kb, nullptr);
+                    HF_CUDA_CHECK(cudaMemcpy(h_ref.data(), d_gus_i8, h_ref.size(), cudaMemcpyDeviceToHost));
+                    launch_ggml_q4k_t16_gate_up_silu_q8_in(cold_t[0], cold_t[1], dxb_i8, dxb_s, dxb_sum,
+                                                           d_gus_i8, d_gus_s, d_gus_sum, 8, Nb, Kb, nullptr, true);
+                    HF_CUDA_CHECK(cudaMemcpy(h_got.data(), d_gus_i8, h_got.size(), cudaMemcpyDeviceToHost));
+                    int md_g = 0;
+                    for (size_t i = 0; i < h_ref.size(); ++i) md_g = std::max(md_g, std::abs(int(h_ref[i]) - int(h_got[i])));
+                    std::printf("  PARITY T16_GUS_M8 (M=8 N=%d K=%d): max_i8_diff=%d\n", Nb, Kb, md_g);
+                    if (md_g > 1) { std::fprintf(stderr, "FAIL T16_GUS_M8!\n"); return 1; }
+                }
+                {
+                    std::vector<int8_t> h_ref16(size_t(16) * Nb), h_got16(size_t(16) * Nb);
+                    launch_ggml_q4k_gate_up_silu_q8_in(cold_q[0], cold_q[1], dxb_i8, dxb_s, dxb_sum,
+                                                       d_gus_i8, d_gus_s, d_gus_sum, 16, Nb, Kb, nullptr);
+                    HF_CUDA_CHECK(cudaMemcpy(h_ref16.data(), d_gus_i8, h_ref16.size(), cudaMemcpyDeviceToHost));
+                    launch_ggml_q4k_t16_gate_up_silu_q8_in(cold_t[0], cold_t[1], dxb_i8, dxb_s, dxb_sum,
+                                                           d_gus_i8, d_gus_s, d_gus_sum, 16, Nb, Kb, nullptr, true);
+                    HF_CUDA_CHECK(cudaMemcpy(h_got16.data(), d_gus_i8, h_got16.size(), cudaMemcpyDeviceToHost));
+                    int md_g16 = 0;
+                    for (size_t i = 0; i < h_ref16.size(); ++i) md_g16 = std::max(md_g16, std::abs(int(h_ref16[i]) - int(h_got16[i])));
+                    std::printf("  PARITY T16_GUS_M16 (M=16 N=%d K=%d): max_i8_diff=%d\n", Nb, Kb, md_g16);
+                    if (md_g16 > 1) { std::fprintf(stderr, "FAIL T16_GUS_M16!\n"); return 1; }
+                    bench_cold("T16_GUS_M16", [&](int idx) {
+                        const int j = (idx * 2) % n_cold;
+                        launch_ggml_q4k_t16_gate_up_silu_q8_in(cold_t[j], cold_t[(j + 1) % n_cold],
+                                                               dxb_i8, dxb_s, dxb_sum,
+                                                               d_gus_i8, d_gus_s, d_gus_sum, 16, Nb, Kb, nullptr, true);
+                    });
+                }
+                bench_cold("T16_GUS_M8", [&](int idx) {
+                    launch_ggml_q4k_t16_gate_up_silu_q8_in(
+                        cold_t[idx], cold_t[(idx + 1) % n_cold], dxb_i8, dxb_s, dxb_sum,
+                        d_gus_i8, d_gus_s, d_gus_sum, 8, Nb, Kb, nullptr, true);
+                });
+                bench_cold("Q4K_T16_GUS", [&](int idx) {
+                    launch_ggml_q4k_t16_gate_up_silu_q8_in(
+                        cold_t[idx], cold_t[(idx + 1) % n_cold], dxb_i8, dxb_s, dxb_sum,
+                        d_gus_i8, d_gus_s, d_gus_sum, Mb, Nb, Kb, nullptr, true);
+                });
+                bench_cold("RAW_U4_READ", [&](int idx) {
+                    bench_raw_u4_read_kernel<<<624, 256>>>(
+                        reinterpret_cast<const uint4*>(cold_t[idx]),
+                        reinterpret_cast<uint32_t*>(dyb),
+                        w_bytes / sizeof(uint4));
+                });
+                bench_cold("Q4_K_ffndn", [&](int idx) {
+                    launch_ggml_q4k_linear_q8_in(cold_q[idx], d_gus_i8, d_gus_s, d_gus_sum, dyb, Mb, 6656, 19968, nullptr);
+                });
+                bench_cold("T16_ffndn", [&](int idx) {
+                    launch_ggml_q4k_t16_linear_q8_in(cold_t[idx], d_gus_i8, d_gus_s, d_gus_sum, dyb, Mb, 6656, 19968, nullptr);
+                });
+                (void)cudaFree(d_gus_i8); (void)cudaFree(d_gus_s); (void)cudaFree(d_gus_sum);
+                for (int i = 0; i < n_cold; ++i) {
+                    (void)cudaFree(cold_q[i]);
+                    (void)cudaFree(cold_t[i]);
+                }
+            }
+            (void)cudaFree(dw_q4k); (void)cudaFree(dw_t16);
+            (void)cudaFree(dxb_i8); (void)cudaFree(dxb_s); (void)cudaFree(dxb_sum); (void)cudaFree(dyb);
         }
     }
 

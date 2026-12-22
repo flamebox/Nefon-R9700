@@ -5,12 +5,12 @@ if(NEFON_USE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
         set(CMAKE_HIP_ARCHITECTURES "gfx1150" CACHE STRING "AMD HIP target architectures")
     endif()
-    project(nefon-r9700 VERSION 0.5.1 LANGUAGES C CXX HIP)
+    project(nefon-r9700 VERSION 0.5.10 LANGUAGES C CXX HIP)
 else()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 86)
     endif()
-    project(nefon-r9700 VERSION 0.5.1 LANGUAGES C CXX CUDA)
+    project(nefon-r9700 VERSION 0.5.10 LANGUAGES C CXX CUDA)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -99,6 +99,7 @@ set(NEFON_HOST_SOURCES
       csrc/multimodal/video_ingest.cpp
       csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
+    csrc/spec_decode/constrained_grammar.cpp
     csrc/memory/lsa_memory_bank.cpp
     csrc/inkling2/inkling2_chat.cpp
     csrc/inkling2/inkling2_http_server.cpp
@@ -244,6 +245,12 @@ if(BUILD_TESTING)
     add_executable(test_server_helpers tests/test_server_helpers.cpp)
     target_link_libraries(test_server_helpers PRIVATE nefon_core)
     add_test(NAME server_helpers COMMAND test_server_helpers)
+
+    # Native C++20 constrained decoding: JSON object / JSON Schema / Qwen4 XML
+    # tool-call grammar, token bitmask cache, forced-token fast path (CPU).
+    add_executable(test_poly_constrained_grammar tests/test_poly_constrained_grammar.cpp)
+    target_link_libraries(test_poly_constrained_grammar PRIVATE nefon_core)
+    add_test(NAME poly_constrained_grammar COMMAND test_poly_constrained_grammar)
 
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
@@ -502,3 +509,18 @@ if(NEFON_BUILD_TESTS)
     add_test(NAME hip_primitives COMMAND nefon-test-primitives)
     set_tests_properties(hip_primitives PROPERTIES LABELS "gpu")
 endif()
+
+include(GNUInstallDirs)
+install(TARGETS nefon-serve RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES
+    docs/RECIPES.md
+    docs/TROUBLESHOOTING.md
+    docs/CLIENTS.md
+    docs/nefon-serve.service
+    DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(PROGRAMS
+    scripts/nefon_bench.py
+    scripts/nefon_pull.py
+    scripts/smoke_clients.py
+    scripts/run_ctest_safe.py
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/nefon/scripts)

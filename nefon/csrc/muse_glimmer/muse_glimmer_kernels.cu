@@ -180,7 +180,7 @@ void mg_rmsnorm_i8_kernel(
     int8_t* __restrict__ out_i8,
     float* __restrict__ out_scale,
     float* __restrict__ out_sum,
-    int M, int H, float eps)
+    int M, int H, float eps, float out_scale_mult)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -200,7 +200,7 @@ void mg_rmsnorm_i8_kernel(
     }
     __shared__ float s_red[256];
     const float tot = block_reduce_sum_256(sq, s_red);
-    const float inv = rsqrtf(tot / float(H) + eps);
+    const float inv = rsqrtf(tot / float(H) + eps) * out_scale_mult;
 
     for (int g = warp; g < ng; g += 8) {
         const int d = g * 32 + lane;
@@ -356,7 +356,8 @@ void mg_q_norm_rope_d128_kernel(
     int past_len_arg, const int32_t* __restrict__ d_past_len,
     int M, int n_heads, float rope_theta, float eps,
     bool apply_rope, bool neox,
-    const int32_t* __restrict__ d_batch_pos = nullptr)
+    const int32_t* __restrict__ d_batch_pos = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr)
 {
     const int warp_global = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -364,7 +365,7 @@ void mg_q_norm_rope_d128_kernel(
     if (warp_global >= total_heads) return;
 
     const int m = warp_global / n_heads;
-    const int q_pos_int = d_batch_pos ? d_batch_pos[m] : ((d_past_len ? *d_past_len : past_len_arg) + m);
+    const int q_pos_int = d_batch_pos ? d_batch_pos[m] : ((d_past_len ? *d_past_len : past_len_arg) + (d_tree_depth ? d_tree_depth[m] : m));
 
     float4* q4 = reinterpret_cast<float4*>(q + size_t(warp_global) * 128);
     float4 v = q4[lane];
@@ -435,7 +436,8 @@ void mg_kv_norm_rope_store_d128_kernel(
     const int32_t* __restrict__ d_batch_slots = nullptr,
     size_t slot_kv_stride = 0,
     const int32_t* __restrict__ d_page_table = nullptr,
-    int page_table_stride = 0)
+    int page_table_stride = 0,
+    const int32_t* __restrict__ d_tree_depth = nullptr)
 {
     const int warp_global = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -444,7 +446,9 @@ void mg_kv_norm_rope_store_d128_kernel(
 
     const int m = warp_global / n_kv_heads;
     const int h = warp_global - m * n_kv_heads;
-    const int k_pos_int = d_batch_pos ? d_batch_pos[m] : ((d_past_len ? *d_past_len : past_len_arg) + m);
+    const int base_pos_int = d_past_len ? *d_past_len : past_len_arg;
+    const int k_pos_int = d_batch_pos ? d_batch_pos[m] : (base_pos_int + (d_tree_depth ? d_tree_depth[m] : m));
+    const int slot_pos_int = d_batch_pos ? d_batch_pos[m] : (base_pos_int + m);
     const int32_t* pt = d_page_table;
     if (d_batch_slots != nullptr) {
         const size_t b_slot = size_t(d_batch_slots[m]);
@@ -506,7 +510,7 @@ void mg_kv_norm_rope_store_d128_kernel(
         }
     }
 
-    const int slot = mg_kv_slot_index(k_pos_int, cache_capacity, pt);
+    const int slot = mg_kv_slot_index(slot_pos_int, cache_capacity, pt);
     const size_t dst_off = (size_t(slot) * size_t(n_kv_heads) + size_t(h)) * 128;
 
     auto pack_h4 = [](const float4& f) -> uint2 {
@@ -809,7 +813,9 @@ void mg_gqa_attention_d128_splitk_kernel(
     int past_len_arg, const int32_t* __restrict__ d_past_len,
     int n_q_heads, int n_kv_heads,
     int sliding_window, int cache_capacity,
-    const int32_t* __restrict__ d_page_table = nullptr)
+    const int32_t* __restrict__ d_page_table = nullptr,
+    const uint32_t* __restrict__ d_tree_mask = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr)
 {
     const int warp_global = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -928,7 +934,9 @@ void mg_gqa_attention_kernel(
     int past_len_arg, const int32_t* __restrict__ d_past_len,
     int M, int n_q_heads, int n_kv_heads, int D,
     int sliding_window, int cache_capacity,
-    const int32_t* __restrict__ d_page_table = nullptr)
+    const int32_t* __restrict__ d_page_table = nullptr,
+    const uint32_t* __restrict__ d_tree_mask = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr)
 {
     const int m = blockIdx.x;
     const int qh = blockIdx.y;
@@ -1001,6 +1009,37 @@ void mg_silu_mul_f16_kernel(const float* __restrict__ gate, const float* __restr
     if (idx < n) {
         const float g = gate[idx];
         out_f16[idx] = __float2half((g / (1.0f + __expf(-g))) * up[idx]);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void mg_silu_mul_i8_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_scale,
+    float* __restrict__ out_sum,
+    int M, int FF)
+{
+    const int m = blockIdx.y;
+    const int g = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
+    const int ng = FF >> 5;
+    if (m >= M || g >= ng) return;
+    const int lane = int(threadIdx.x) & 31;
+    const size_t idx = size_t(m) * size_t(FF) + size_t(g) * 32 + size_t(lane);
+    const float gv = gate[idx];
+    const float uv = up[idx];
+    const float val = (gv / (1.0f + __expf(-gv))) * uv;
+    float mx = warp_reduce_max32(fabsf(val));
+    mx = __shfl_sync(0xFFFFFFFFu, mx, 0);
+    const float xs = fmaxf(mx * (1.0f / 127.0f), 1e-8f);
+    const int qi = max(-127, min(127, __float2int_rn(val / xs)));
+    out_i8[idx] = static_cast<int8_t>(qi);
+    const float qsum = warp_reduce_sum32(float(qi));
+    if (lane == 0) {
+        const size_t sg = size_t(m) * size_t(ng) + size_t(g);
+        out_scale[sg] = xs;
+        out_sum[sg] = qsum * xs;
     }
 }
 
@@ -1310,10 +1349,10 @@ void launch_mg_rmsnorm(
 void launch_mg_rmsnorm_i8(
     const float* x, const float* w,
     int8_t* out_i8, float* out_scale, float* out_sum,
-    int M, int H, float eps, cudaStream_t stream)
+    int M, int H, float eps, cudaStream_t stream, float out_scale_mult)
 {
     if (M <= 0) return;
-    mg_rmsnorm_i8_kernel<<<M, 256, 0, stream>>>(x, w, out_i8, out_scale, out_sum, M, H, eps);
+    mg_rmsnorm_i8_kernel<<<M, 256, 0, stream>>>(x, w, out_i8, out_scale, out_sum, M, H, eps, out_scale_mult);
 }
 
 void launch_mg_f32_to_i8(
@@ -1396,14 +1435,15 @@ void launch_mg_q_norm_rope(
     int past_len, int M, int n_heads, int head_dim,
     int rope_dim, float rope_theta, float eps,
     bool apply_rope, bool neox, cudaStream_t stream,
-    const int32_t* d_past_len)
+    const int32_t* d_past_len, const int32_t* d_tree_depth)
 {
     if (M <= 0) return;
     if (head_dim == 128 && rope_dim == 128) {
         const int warps = M * n_heads;
         const int blocks = (warps + 3) / 4;
         mg_q_norm_rope_d128_kernel<<<blocks, 128, 0, stream>>>(
-            q, q_norm, past_len, d_past_len, M, n_heads, rope_theta, eps, apply_rope, neox);
+            q, q_norm, past_len, d_past_len, M, n_heads, rope_theta, eps, apply_rope, neox,
+            nullptr, d_tree_depth);
         return;
     }
     dim3 grid(M, n_heads);
@@ -1417,7 +1457,8 @@ void launch_mg_kv_norm_rope_store(
     int past_len, int M, int n_kv_heads, int head_dim,
     int rope_dim, float rope_theta, float eps,
     bool apply_rope, bool neox, int cache_capacity, cudaStream_t stream,
-    const int32_t* d_past_len, const int32_t* d_page_table)
+    const int32_t* d_past_len, const int32_t* d_page_table,
+    const int32_t* d_tree_depth)
 {
     if (M <= 0) return;
     if (head_dim == 128 && rope_dim == 128) {
@@ -1426,7 +1467,7 @@ void launch_mg_kv_norm_rope_store(
         mg_kv_norm_rope_store_d128_kernel<<<blocks, 128, 0, stream>>>(
             k, v, k_norm, k_cache, v_cache, past_len, d_past_len,
             M, n_kv_heads, rope_theta, eps, apply_rope, neox, cache_capacity,
-            nullptr, nullptr, 0, d_page_table, 0);
+            nullptr, nullptr, 0, d_page_table, 0, d_tree_depth);
         return;
     }
     dim3 grid(M, n_kv_heads);
@@ -1452,7 +1493,8 @@ void mg_kv_norm_rope_store_d128_i8_kernel(
     size_t slot_kv_stride = 0,
     size_t slot_scale_stride = 0,
     const int32_t* __restrict__ d_page_table = nullptr,
-    int page_table_stride = 0)
+    int page_table_stride = 0,
+    const int32_t* __restrict__ d_tree_depth = nullptr)
 {
     const int warp_global = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -1461,7 +1503,9 @@ void mg_kv_norm_rope_store_d128_i8_kernel(
 
     const int m = warp_global / n_kv_heads;
     const int h = warp_global - m * n_kv_heads;
-    const int k_pos_int = d_batch_pos ? d_batch_pos[m] : ((d_past_len ? *d_past_len : past_len_arg) + m);
+    const int base_pos_int = d_past_len ? *d_past_len : past_len_arg;
+    const int k_pos_int = d_batch_pos ? d_batch_pos[m] : (base_pos_int + (d_tree_depth ? d_tree_depth[m] : m));
+    const int slot_pos_int = d_batch_pos ? d_batch_pos[m] : (base_pos_int + m);
     const int32_t* pt = d_page_table;
     if (d_batch_slots != nullptr) {
         const size_t b_slot = size_t(d_batch_slots[m]);
@@ -1525,7 +1569,7 @@ void mg_kv_norm_rope_store_d128_i8_kernel(
     const float sk = fmaxf(__shfl_sync(0xFFFFFFFFu, mk, 0) / 127.0f, 1e-8f);
     const float sv = fmaxf(__shfl_sync(0xFFFFFFFFu, mv, 0) / 127.0f, 1e-8f);
 
-    const int slot = mg_kv_slot_index(k_pos_int, cache_capacity, pt);
+    const int slot = mg_kv_slot_index(slot_pos_int, cache_capacity, pt);
     const size_t dst_off = (size_t(slot) * size_t(n_kv_heads) + size_t(h)) * 128;
     reinterpret_cast<int32_t*>(k_cache + dst_off)[lane] = pack_f4_i8(kv, 1.0f / sk);
     reinterpret_cast<int32_t*>(v_cache + dst_off)[lane] = pack_f4_i8(vv, 1.0f / sv);
@@ -1660,7 +1704,9 @@ void mg_gqa_attention_d128_splitk_i8_kernel(
     int past_len_arg, const int32_t* __restrict__ d_past_len,
     int n_q_heads, int n_kv_heads,
     int sliding_window, int cache_capacity,
-    const int32_t* __restrict__ d_page_table = nullptr)
+    const int32_t* __restrict__ d_page_table = nullptr,
+    const uint32_t* __restrict__ d_tree_mask = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr)
 {
     const int warp_global = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -1808,6 +1854,14 @@ void mg_gqa_attention_d128_i8_kernel(
 
 constexpr int MG_M_MAX_SPLIT_K = 32;
 
+__device__ __forceinline__ bool mg_tree_k_ok(
+    int k_pos, int past_len, int q_pos, uint32_t tree_mask, bool has_mask)
+{
+    if (!has_mask) return k_pos <= q_pos;
+    if (k_pos < past_len) return true;
+    return (k_pos <= q_pos) && (((tree_mask >> (k_pos - past_len)) & 1u) != 0u);
+}
+
 template <bool IS_INT8, bool SPLIT_K>
 __global__ __launch_bounds__(256)
 void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
@@ -1825,7 +1879,9 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
     int M, int n_q_heads, int n_kv_heads,
     int sliding_window, int cache_capacity,
     const int32_t* __restrict__ d_page_table = nullptr,
-    __half* __restrict__ out_f16 = nullptr)
+    __half* __restrict__ out_f16 = nullptr,
+    const uint32_t* __restrict__ d_tree_mask = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr)
 {
     const int m_base = int(blockIdx.x) * 4;
     const int kvh    = int(blockIdx.y);
@@ -1845,14 +1901,17 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
     float4 acc[2][4];
     int q_pos[2];
     int k_start_m[2];
+    uint32_t tree_mask[2];
 
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
         const int m = m_base + wm * 2 + mi;
         const bool valid = (m < M);
         q_pos[mi] = valid ? (past_len + m) : -1;
-        k_start_m[mi] = (valid && sliding_window > 0 && q_pos[mi] + 1 > sliding_window)
-                            ? (q_pos[mi] + 1 - sliding_window) : 0;
+        const int q_depth_pos = valid ? (past_len + (d_tree_depth ? d_tree_depth[m] : m)) : -1;
+        k_start_m[mi] = (valid && sliding_window > 0 && q_depth_pos + 1 > sliding_window)
+                            ? (q_depth_pos + 1 - sliding_window) : 0;
+        tree_mask[mi] = (valid && d_tree_mask) ? d_tree_mask[m] : 0u;
         #pragma unroll
         for (int qi = 0; qi < 4; ++qi) {
             if (valid) {
@@ -1871,8 +1930,9 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
     }
 
     const int blk_q_max = min(M - 1, m_base + 3) + past_len;
-    const int blk_k_start = (sliding_window > 0 && (past_len + m_base) + 1 > sliding_window)
-                                ? ((past_len + m_base) + 1 - sliding_window) : 0;
+    const int blk_k_min_pos = d_tree_depth ? past_len : (past_len + m_base);
+    const int blk_k_start = (sliding_window > 0 && blk_k_min_pos + 1 > sliding_window)
+                                ? (blk_k_min_pos + 1 - sliding_window) : 0;
     const int blk_k_end = blk_q_max + 1;
 
     __shared__ uint2 s_k[32][32];
@@ -1929,7 +1989,7 @@ void mg_gqa_attention_d128_gqa16_br4_prefill_kernel(
 
             #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
-                if (k_pos >= k_start_m[mi] && k_pos <= q_pos[mi]) {
+                if (k_pos >= k_start_m[mi] && mg_tree_k_ok(k_pos, past_len, q_pos[mi], tree_mask[mi], d_tree_mask != nullptr)) {
                     #pragma unroll
                     for (int qi = 0; qi < 4; ++qi) {
                         float dot = q4[mi][qi].x * k4.x + q4[mi][qi].y * k4.y +
@@ -2049,7 +2109,9 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
     int past_len_arg, const int32_t* __restrict__ d_past_len,
     int M, int n_q_heads, int n_kv_heads,
     int sliding_window, int cache_capacity,
-    const int32_t* __restrict__ d_page_table = nullptr)
+    const int32_t* __restrict__ d_page_table = nullptr,
+    const uint32_t* __restrict__ d_tree_mask = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr)
 {
     typedef short    wmma_bf16x16_t __attribute__((ext_vector_type(16)));
     typedef float    wmma_f32x8_t   __attribute__((ext_vector_type(8)));
@@ -2090,8 +2152,10 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
     }
 
     const int q_pos = valid_m ? (past_len + m) : -1;
-    const int k_start_m = (valid_m && sliding_window > 0 && q_pos + 1 > sliding_window)
-                              ? (q_pos + 1 - sliding_window) : 0;
+    const int q_depth_pos = valid_m ? (past_len + (d_tree_depth ? d_tree_depth[m] : m)) : -1;
+    const int k_start_m = (valid_m && sliding_window > 0 && q_depth_pos + 1 > sliding_window)
+                              ? (q_depth_pos + 1 - sliding_window) : 0;
+    const uint32_t tree_mask_m = (valid_m && d_tree_mask) ? d_tree_mask[m] : 0u;
 
     float m_max[8];
     float l_sum[8];
@@ -2104,8 +2168,9 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
     }
 
     const int blk_q_max = min(M - 1, m_base + 7) + past_len;
-    const int blk_k_start = (sliding_window > 0 && (past_len + m_base) + 1 > sliding_window)
-                                ? ((past_len + m_base) + 1 - sliding_window) : 0;
+    const int blk_k_min_pos = d_tree_depth ? past_len : (past_len + m_base);
+    const int blk_k_start = (sliding_window > 0 && blk_k_min_pos + 1 > sliding_window)
+                                ? (blk_k_min_pos + 1 - sliding_window) : 0;
     const int blk_k_end = blk_q_max + 1;
     const int total_tiles = (blk_k_end > blk_k_start) ? ((blk_k_end - blk_k_start + 15) >> 4) : 0;
     const int t0 = (sp * total_tiles) / split_k;
@@ -2195,7 +2260,8 @@ void mg_gqa_attention_d128_gqa16_wmma_m8_kernel(
             }
 
             const int k_pos = kp_base + l16;
-            const bool k_ok = (l16 < tile_len) && (k_pos >= k_start_m) && (k_pos <= q_pos);
+            const bool k_ok = (l16 < tile_len) && (k_pos >= k_start_m) &&
+                              mg_tree_k_ok(k_pos, past_len, q_pos, tree_mask_m, d_tree_mask != nullptr);
             float alpha_arr[8];
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -2262,7 +2328,8 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
     int split_k,
     int past_len_arg,
     const int32_t* __restrict__ d_past_len,
-    int M, int n_q_heads, int n_kv_heads)
+    int M, int n_q_heads, int n_kv_heads,
+    const uint32_t* __restrict__ d_tree_mask = nullptr)
 {
     typedef short    wmma_bf16x16_t __attribute__((ext_vector_type(16)));
     typedef float    wmma_f32x8_t   __attribute__((ext_vector_type(8)));
@@ -2338,6 +2405,7 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
     }
 
     const int q_pos = valid_m ? (past_len + m) : -1;
+    const uint32_t tree_mask_m = (valid_m && d_tree_mask) ? d_tree_mask[m] : 0u;
     float m_max[8];
     float l_sum[8];
     wmma_f32x8_t o_acc[8];
@@ -2417,7 +2485,7 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
                 s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q_bf16[kc], kb, s_acc);
             }
             const int k_pos = kp_base + l16;
-            const bool k_ok = (l16 < tile_len) && (k_pos <= q_pos);
+            const bool k_ok = (l16 < tile_len) && mg_tree_k_ok(k_pos, past_len, q_pos, tree_mask_m, d_tree_mask != nullptr);
             float alpha_arr[8];
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -2544,7 +2612,7 @@ void mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel(
                     s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q_bf16[kc], kb, s_acc);
                 }
                 const int k_pos = tail_base + g0 + l16;
-                const bool k_ok = (l16 < tile_len) && (k_pos <= q_pos);
+                const bool k_ok = (l16 < tile_len) && mg_tree_k_ok(k_pos, past_len, q_pos, tree_mask_m, d_tree_mask != nullptr);
                 float alpha_arr[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
@@ -2606,7 +2674,8 @@ void launch_mg_kv_norm_rope_store_i8(
     int past_len, int M, int n_kv_heads, int head_dim,
     int rope_dim, float rope_theta, float eps,
     bool apply_rope, bool neox, int cache_capacity, cudaStream_t stream,
-    const int32_t* d_past_len, const int32_t* d_page_table)
+    const int32_t* d_past_len, const int32_t* d_page_table,
+    const int32_t* d_tree_depth)
 {
     if (M <= 0) return;
     (void)head_dim; (void)rope_dim;
@@ -2615,7 +2684,7 @@ void launch_mg_kv_norm_rope_store_i8(
     mg_kv_norm_rope_store_d128_i8_kernel<<<blocks, 128, 0, stream>>>(
         k, v, k_norm, k_cache, v_cache, k_scale, v_scale, past_len, d_past_len,
         M, n_kv_heads, rope_theta, eps, apply_rope, neox, cache_capacity,
-        nullptr, nullptr, 0, 0, d_page_table, 0);
+        nullptr, nullptr, 0, 0, d_page_table, 0, d_tree_depth);
 }
 
 void launch_mg_gqa_attention_i8(
@@ -2624,7 +2693,8 @@ void launch_mg_gqa_attention_i8(
     int past_len, int M, int n_q_heads, int n_kv_heads, int head_dim,
     int sliding_window, int cache_capacity, cudaStream_t stream,
     const float* gate, float* d_partial, const int32_t* d_past_len, __nv_bfloat16* out_bf16,
-    const int32_t* d_page_table, __half* out_f16)
+    const int32_t* d_page_table, __half* out_f16,
+    const uint32_t* d_tree_mask, const int32_t* d_tree_depth)
 {
     if (M <= 0) return;
     (void)head_dim;
@@ -2658,11 +2728,12 @@ void launch_mg_gqa_attention_i8(
             if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
                 if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
-                    const int split_k = (d_past_len != nullptr) ? 24 : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? 24 : 16));
+                    const int split_k = (d_past_len != nullptr) ? ((sliding_window > 0 && sliding_window <= 2080) ? 12 : 24) : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? 24 : 16));
                     dim3 grid((M + 7) / 8, n_kv_heads, split_k);
                     mg_gqa_attention_d128_gqa16_wmma_m8_kernel<true><<<grid, 256, 0, stream>>>(
                         q, k_cache, v_cache, k_scale, v_scale, d_partial, split_k, past_len, d_past_len,
-                        M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
+                        M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
+                        d_tree_mask, d_tree_depth);
                     mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
                         d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
                     return;
@@ -2672,7 +2743,8 @@ void launch_mg_gqa_attention_i8(
                 dim3 grid((M + 3) / 4, n_kv_heads, split_k);
                 mg_gqa_attention_d128_gqa16_br4_prefill_kernel<true, true><<<grid, 256, 0, stream>>>(
                     q, k_cache, v_cache, k_scale, v_scale, gate, out, out_bf16, d_partial, split_k, past_len, d_past_len,
-                    M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16);
+                    M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16,
+                    d_tree_mask, d_tree_depth);
                 mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
                     d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
                 return;
@@ -2701,7 +2773,8 @@ void launch_mg_gqa_attention(
     int past_len, int M, int n_q_heads, int n_kv_heads, int head_dim,
     int sliding_window, int cache_capacity, cudaStream_t stream,
     const float* gate, float* d_partial, const int32_t* d_past_len, __nv_bfloat16* out_bf16,
-    const int32_t* d_page_table, __half* out_f16)
+    const int32_t* d_page_table, __half* out_f16,
+    const uint32_t* d_tree_mask, const int32_t* d_tree_depth)
 {
     if (M <= 0) return;
     if (head_dim == 128) {
@@ -2735,11 +2808,12 @@ void launch_mg_gqa_attention(
                 if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
                     if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
-                        const int split_k = (d_past_len != nullptr) ? 24 : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? 24 : 16));
+                        const int split_k = (d_past_len != nullptr) ? ((sliding_window > 0 && sliding_window <= 2080) ? 12 : 24) : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? 24 : 16));
                         dim3 grid((M + 7) / 8, n_kv_heads, split_k);
                         mg_gqa_attention_d128_gqa16_wmma_m8_kernel<false><<<grid, 256, 0, stream>>>(
                             q, k_cache, v_cache, nullptr, nullptr, d_partial, split_k, past_len, d_past_len,
-                            M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table);
+                            M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
+                            d_tree_mask, d_tree_depth);
                         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
                             d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
                         return;
@@ -2749,7 +2823,8 @@ void launch_mg_gqa_attention(
                     dim3 grid((M + 3) / 4, n_kv_heads, split_k);
                     mg_gqa_attention_d128_gqa16_br4_prefill_kernel<false, true><<<grid, 256, 0, stream>>>(
                         q, k_cache, v_cache, nullptr, nullptr, gate, out, out_bf16, d_partial, split_k, past_len, d_past_len,
-                        M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16);
+                        M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table, out_f16,
+                        d_tree_mask, d_tree_depth);
                     mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
                         d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
                     return;
@@ -2792,6 +2867,22 @@ void launch_mg_silu_mul(float* gate, const float* up, size_t n, cudaStream_t str
 void launch_mg_silu_mul_f16(const float* gate, const float* up, __half* out_f16, size_t n, cudaStream_t stream) {
     if (n == 0) return;
     mg_silu_mul_f16_kernel<<<int((n + 255) / 256), 256, 0, stream>>>(gate, up, out_f16, n);
+}
+
+void launch_mg_silu_mul_i8(
+    const float* gate,
+    const float* up,
+    int8_t* out_i8,
+    float* out_scale,
+    float* out_sum,
+    int M,
+    int FF,
+    cudaStream_t stream)
+{
+    if (M <= 0 || FF <= 0) return;
+    const int ng = FF >> 5;
+    dim3 grid((ng + 7) / 8, M);
+    mg_silu_mul_i8_kernel<<<grid, 256, 0, stream>>>(gate, up, out_i8, out_scale, out_sum, M, FF);
 }
 
 void launch_mg_scale_f32(float* x, float scale, size_t n, cudaStream_t stream) {
@@ -3219,7 +3310,8 @@ void mg_gqa_attention_d128_kvarn_kernel(
     const int32_t* __restrict__ d_past_len,
     int M,
     int n_q_heads,
-    int n_kv_heads)
+    int n_kv_heads,
+    const uint32_t* __restrict__ d_tree_mask = nullptr)
 {
     constexpr int D = 128;
     constexpr int G = kvarn::KVARN_GROUP;
@@ -3419,7 +3511,8 @@ void mg_gqa_attention_d128_gqa16_kvarn_kernel(
     const int32_t* __restrict__ d_past_len,
     int M,
     int n_q_heads,
-    int n_kv_heads)
+    int n_kv_heads,
+    const uint32_t* __restrict__ d_tree_mask = nullptr)
 {
     constexpr int D = 128;
     constexpr int G = kvarn::KVARN_GROUP;
@@ -3525,11 +3618,12 @@ void mg_gqa_attention_d128_gqa16_kvarn_kernel(
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) qr[i] = __half2float(s_q_rot[mr][hr][lane * 4 + i]);
                     const int q_pos = eff_past + m;
+                    const uint32_t tree_mask_m = d_tree_mask ? d_tree_mask[m] : 0u;
                     float sub_max = -1e30f;
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         float kd = 0.0f;
-                        if (page_start + g0 + j <= q_pos) {
+                        if (mg_tree_k_ok(page_start + g0 + j, eff_past, q_pos, tree_mask_m, d_tree_mask != nullptr)) {
                             #pragma unroll
                             for (int i = 0; i < 4; ++i) {
                                 kd += qr[i] * __half2float(s_kv[j][lane * 4 + i]);
@@ -3617,11 +3711,12 @@ void mg_gqa_attention_d128_gqa16_kvarn_kernel(
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) qu[i] = __half2float(s_q_unrot[mr][hr][lane * 4 + i]);
                     const int q_pos = eff_past + m;
+                    const uint32_t tree_mask_m = d_tree_mask ? d_tree_mask[m] : 0u;
                     float scores[8];
                     float sub_max = -1e30f;
                     for (int j = 0; j < cnt; ++j) {
                         float kd = 0.0f;
-                        if (tail_base + g0 + j <= q_pos) {
+                        if (mg_tree_k_ok(tail_base + g0 + j, eff_past, q_pos, tree_mask_m, d_tree_mask != nullptr)) {
                             const int kv_off = (g0 + j) * kvd + hk * D + lane * 4;
                             #pragma unroll
                             for (int i = 0; i < 4; ++i) kd += qu[i] * __half2float(k_tail[kv_off + i]);
@@ -3643,7 +3738,7 @@ void mg_gqa_attention_d128_gqa16_kvarn_kernel(
                     }
                     m_max[pr] = m_new;
                     for (int j = 0; j < cnt; ++j) {
-                        if (tail_base + g0 + j <= q_pos) {
+                        if (mg_tree_k_ok(tail_base + g0 + j, eff_past, q_pos, tree_mask_m, d_tree_mask != nullptr)) {
                             const float prob = expf(scores[j] - m_new);
                             l_sum[pr] += prob;
                             const int kv_off = (g0 + j) * kvd + hk * D + lane * 4;
@@ -3770,7 +3865,8 @@ void launch_mg_gqa_attention_kvarn(
     const int32_t* d_page_table, float* out,
     int past_len, int M, int n_q_heads, int n_kv_heads, int v_bits,
     cudaStream_t stream, const float* gate, float* d_partial,
-    __nv_bfloat16* out_bf16, __half* out_f16, const int32_t* d_past_len)
+    __nv_bfloat16* out_bf16, __half* out_f16, const int32_t* d_past_len,
+    const uint32_t* d_tree_mask)
 {
     if (M <= 0) return;
     const int total_full_pages = (past_len + M) >> 7;
@@ -3792,18 +3888,18 @@ void launch_mg_gqa_attention_kvarn(
     }
     if (M >= 2 && M <= 16 && n_kv_heads > 0 && (n_q_heads / n_kv_heads) == 16 &&
         d_partial != nullptr && (d_past_len != nullptr || total_full_pages >= 4)) {
-        const int split_k = d_past_len ? 16 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));
+        const int split_k = d_past_len ? 24 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
         if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
             dim3 grid((M + 7) / 8, n_kv_heads, split_k);
             if (v_bits == 2) {
                 mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<2><<<grid, 256, 0, stream>>>(
                     q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
-                    d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads);
+                    d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask);
             } else {
                 mg_gqa_attention_d128_gqa16_kvarn_wmma_kernel<4><<<grid, 256, 0, stream>>>(
                     q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table,
-                    d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads);
+                    d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask);
             }
             mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
                 d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
@@ -3814,18 +3910,18 @@ void launch_mg_gqa_attention_kvarn(
         if (v_bits == 2) {
             mg_gqa_attention_d128_gqa16_kvarn_kernel<2, true><<<grid, 256, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads);
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask);
         } else {
             mg_gqa_attention_d128_gqa16_kvarn_kernel<4, true><<<grid, 256, 0, stream>>>(
                 q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
-                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads);
+                out, out_bf16, out_f16, d_partial, split_k, past_len, d_past_len, M, n_q_heads, n_kv_heads, d_tree_mask);
         }
         mg_gqa_attention_d128_m_combine_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
             d_partial, gate, out, out_bf16, n_q_heads, split_k, out_f16);
         return;
     }
     if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || total_full_pages >= 4)) {
-        const int split_k = d_past_len ? 16 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));
+        const int split_k = d_past_len ? 24 : ((total_full_pages >= 512) ? 32 : ((total_full_pages >= 32) ? 16 : 8));
         dim3 grid(M, n_q_heads, split_k);
         if (v_bits == 2) {
             mg_gqa_attention_d128_kvarn_kernel<2, true><<<grid, 32, 0, stream>>>(
@@ -3851,6 +3947,222 @@ void launch_mg_gqa_attention_kvarn(
             q, kvarn_tiles, tile_bytes, k_tail, v_tail, d_page_table, gate,
             out, out_bf16, out_f16, nullptr, 1, past_len, d_past_len, M, n_q_heads, n_kv_heads);
     }
+}
+
+__device__ __forceinline__ void mg_merge_top2(
+    float& v1, int32_t& i1, float& v2, int32_t& i2, float cv, int32_t ci)
+{
+    if (ci < 0 || ci == i1) {
+        if (ci == i1 && cv > v1) v1 = cv;
+        return;
+    }
+    if (cv > v1) {
+        v2 = v1; i2 = i1;
+        v1 = cv; i1 = ci;
+    } else if (cv > v2) {
+        v2 = cv; i2 = ci;
+    }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256)
+void mg_top2_rows_kernel(
+    const T* __restrict__ logits,
+    int V, int stride,
+    int32_t* __restrict__ d_top2_ids)
+{
+    const int m = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const T* row = logits + size_t(m) * size_t(stride);
+
+    float v1 = -1e30f, v2 = -1e30f;
+    int32_t i1 = -1, i2 = -1;
+    for (int idx = tid; idx < V; idx += 256) {
+        const float val = sizeof(T) == 2 ? __half2float(row[idx]) : float(row[idx]);
+        mg_merge_top2(v1, i1, v2, i2, val, idx);
+    }
+
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        const float   ov1 = __shfl_xor_sync(0xFFFFFFFFu, v1, off);
+        const int32_t oi1 = __shfl_xor_sync(0xFFFFFFFFu, i1, off);
+        const float   ov2 = __shfl_xor_sync(0xFFFFFFFFu, v2, off);
+        const int32_t oi2 = __shfl_xor_sync(0xFFFFFFFFu, i2, off);
+        mg_merge_top2(v1, i1, v2, i2, ov1, oi1);
+        mg_merge_top2(v1, i1, v2, i2, ov2, oi2);
+    }
+
+    __shared__ float   s_v1[8], s_v2[8];
+    __shared__ int32_t s_i1[8], s_i2[8];
+    if (lane == 0) {
+        s_v1[warp] = v1; s_i1[warp] = i1;
+        s_v2[warp] = v2; s_i2[warp] = i2;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float   wv1 = (lane < 8) ? s_v1[lane] : -1e30f;
+        int32_t wi1 = (lane < 8) ? s_i1[lane] : -1;
+        float   wv2 = (lane < 8) ? s_v2[lane] : -1e30f;
+        int32_t wi2 = (lane < 8) ? s_i2[lane] : -1;
+        #pragma unroll
+        for (int off = 4; off >= 1; off >>= 1) {
+            const float   ov1 = __shfl_xor_sync(0xFFFFFFFFu, wv1, off);
+            const int32_t oi1 = __shfl_xor_sync(0xFFFFFFFFu, wi1, off);
+            const float   ov2 = __shfl_xor_sync(0xFFFFFFFFu, wv2, off);
+            const int32_t oi2 = __shfl_xor_sync(0xFFFFFFFFu, wi2, off);
+            mg_merge_top2(wv1, wi1, wv2, wi2, ov1, oi1);
+            mg_merge_top2(wv1, wi1, wv2, wi2, ov2, oi2);
+        }
+        if (lane == 0) {
+            d_top2_ids[m * 2 + 0] = wi1;
+            d_top2_ids[m * 2 + 1] = wi2;
+        }
+    }
+}
+
+void launch_mg_top2_rows_f32(
+    const float* logits, int M, int V, int32_t* d_top2_ids,
+    cudaStream_t stream, int stride)
+{
+    if (M <= 0 || V <= 0) return;
+    const int eff_stride = (stride > 0) ? stride : V;
+    mg_top2_rows_kernel<float><<<M, 256, 0, stream>>>(logits, V, eff_stride, d_top2_ids);
+}
+
+void launch_mg_top2_rows_f16(
+    const __half* logits, int M, int V, int32_t* d_top2_ids,
+    cudaStream_t stream, int stride)
+{
+    if (M <= 0 || V <= 0) return;
+    const int eff_stride = (stride > 0) ? stride : V;
+    mg_top2_rows_kernel<__half><<<M, 256, 0, stream>>>(logits, V, eff_stride, d_top2_ids);
+}
+
+__global__ __launch_bounds__(256)
+void mg_compact_tree_kv_f16_kernel(
+    __half* __restrict__ k_cache,
+    __half* __restrict__ v_cache,
+    size_t layer_stride,
+    int base_pos, int cache_cap,
+    const int32_t* __restrict__ d_src_slots,
+    int kvd,
+    const int32_t* __restrict__ d_page_table)
+{
+    const int layer = int(blockIdx.x);
+    const int dst_i = int(blockIdx.y) + 1;
+    const int src_i = d_src_slots[dst_i];
+    if (src_i == dst_i) return;
+
+    const int src_slot = mg_kv_slot_index(base_pos + src_i, cache_cap, d_page_table);
+    const int dst_slot = mg_kv_slot_index(base_pos + dst_i, cache_cap, d_page_table);
+    const size_t l_off = size_t(layer) * layer_stride;
+    __half* kc = k_cache + l_off;
+    __half* vc = v_cache + l_off;
+    const size_t s_off = size_t(src_slot) * size_t(kvd);
+    const size_t d_off = size_t(dst_slot) * size_t(kvd);
+    for (int d = int(threadIdx.x); d < kvd; d += 256) {
+        kc[d_off + d] = kc[s_off + d];
+        vc[d_off + d] = vc[s_off + d];
+    }
+}
+
+void launch_mg_compact_tree_kv_f16(
+    __half* k_cache, __half* v_cache,
+    int num_layers, size_t layer_stride, size_t slot_kv_stride,
+    int slot_id, int base_pos, int cache_cap,
+    const int32_t* d_src_slots, int k_acc, int kvd,
+    const int32_t* d_page_table, cudaStream_t stream)
+{
+    (void)slot_kv_stride;
+    (void)slot_id;
+    if (num_layers <= 0 || k_acc <= 1 || kvd <= 0) return;
+    dim3 grid(num_layers, k_acc - 1);
+    mg_compact_tree_kv_f16_kernel<<<grid, 256, 0, stream>>>(
+        k_cache, v_cache, layer_stride, base_pos, cache_cap, d_src_slots, kvd, d_page_table);
+}
+
+__global__ __launch_bounds__(256)
+void mg_compact_tree_kv_i8_kernel(
+    int8_t* __restrict__ k_cache,
+    int8_t* __restrict__ v_cache,
+    float* __restrict__ k_scale,
+    float* __restrict__ v_scale,
+    size_t layer_stride,
+    size_t s_stride,
+    int base_pos, int cache_cap,
+    const int32_t* __restrict__ d_src_slots,
+    int kvd, int n_kv_heads,
+    const int32_t* __restrict__ d_page_table)
+{
+    const int layer = int(blockIdx.x);
+    const int dst_i = int(blockIdx.y) + 1;
+    const int src_i = d_src_slots[dst_i];
+    if (src_i == dst_i) return;
+
+    const int src_slot = mg_kv_slot_index(base_pos + src_i, cache_cap, d_page_table);
+    const int dst_slot = mg_kv_slot_index(base_pos + dst_i, cache_cap, d_page_table);
+    const size_t l_off = size_t(layer) * layer_stride;
+    int8_t* kc = k_cache + l_off;
+    int8_t* vc = v_cache + l_off;
+    const size_t s_off = size_t(src_slot) * size_t(kvd);
+    const size_t d_off = size_t(dst_slot) * size_t(kvd);
+    for (int d = int(threadIdx.x); d < kvd; d += 256) {
+        kc[d_off + d] = kc[s_off + d];
+        vc[d_off + d] = vc[s_off + d];
+    }
+    const int tid = int(threadIdx.x);
+    if (tid < n_kv_heads) {
+        const size_t ls_off = size_t(layer) * s_stride;
+        k_scale[ls_off + size_t(dst_slot) * size_t(n_kv_heads) + tid] =
+            k_scale[ls_off + size_t(src_slot) * size_t(n_kv_heads) + tid];
+        v_scale[ls_off + size_t(dst_slot) * size_t(n_kv_heads) + tid] =
+            v_scale[ls_off + size_t(src_slot) * size_t(n_kv_heads) + tid];
+    }
+}
+
+void launch_mg_compact_tree_kv_i8(
+    int8_t* k_cache, int8_t* v_cache, float* k_scale, float* v_scale,
+    int num_layers, size_t layer_stride, size_t s_stride,
+    int base_pos, int cache_cap,
+    const int32_t* d_src_slots, int k_acc, int kvd, int n_kv_heads,
+    const int32_t* d_page_table, cudaStream_t stream)
+{
+    if (num_layers <= 0 || k_acc <= 1 || kvd <= 0) return;
+    dim3 grid(num_layers, k_acc - 1);
+    mg_compact_tree_kv_i8_kernel<<<grid, 256, 0, stream>>>(
+        k_cache, v_cache, k_scale, v_scale, layer_stride, s_stride,
+        base_pos, cache_cap, d_src_slots, kvd, n_kv_heads, d_page_table);
+}
+
+__global__ __launch_bounds__(256)
+void mg_compact_tree_taps_kernel(
+    float* __restrict__ d_taps,
+    int taps_stride, int H,
+    const int32_t* __restrict__ d_src_slots)
+{
+    const int tap = int(blockIdx.x);
+    const int dst_i = int(blockIdx.y) + 1;
+    const int src_i = d_src_slots[dst_i];
+    if (src_i == dst_i) return;
+
+    float* base = d_taps + size_t(tap) * size_t(taps_stride) * size_t(H);
+    const float* src = base + size_t(src_i) * size_t(H);
+    float* dst = base + size_t(dst_i) * size_t(H);
+    for (int d = int(threadIdx.x); d < H; d += 256) {
+        dst[d] = src[d];
+    }
+}
+
+void launch_mg_compact_tree_taps(
+    float* d_taps, int num_taps, int taps_stride, int H,
+    const int32_t* d_src_slots, int k_acc, cudaStream_t stream)
+{
+    if (num_taps <= 0 || k_acc <= 1 || H <= 0) return;
+    dim3 grid(num_taps, k_acc - 1);
+    mg_compact_tree_taps_kernel<<<grid, 256, 0, stream>>>(d_taps, taps_stride, H, d_src_slots);
 }
 
 } // namespace muse_glimmer

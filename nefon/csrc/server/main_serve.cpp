@@ -3,6 +3,9 @@
 #include "http_server.hpp"
 #include "serve_cli.hpp"
 #include "inkling2_config.hpp"
+#include "preflight_doctor.hpp"
+#include <cctype>
+#include <iostream>
 #include "inkling2_chat.hpp"
 #include "inkling2_dflash2.cuh"
 #include "inkling2_dspark.cuh"
@@ -87,6 +90,22 @@ struct SignalWatcher {
     }
 };
 
+static void print_startup_banner(const ServeCliOptions& opt,
+                                 const char* arch_name,
+                                 int max_ctx,
+                                 const char* drafter,
+                                 bool photon) {
+    std::fprintf(stderr,
+        "\n[nefon-serve] Ready:\n"
+        "  Web UI:     http://%s:%d/ui\n"
+        "  Model:      %s (arch=%s)\n"
+        "  KV/Ctx:     kv=%s max_ctx=%d\n"
+        "  Drafter:    %s  PHOTON=%s\n\n",
+        opt.scfg.host.c_str(), opt.scfg.port, opt.scfg.model_id.c_str(), arch_name,
+        opt.ecfg.kv_cache_mode.empty() ? "int8" : opt.ecfg.kv_cache_mode.c_str(),
+        max_ctx, drafter, photon ? "on" : "off");
+}
+
 int main(int argc, char** argv) {
     ServeCliOptions opt;
     try {
@@ -104,6 +123,74 @@ int main(int argc, char** argv) {
         print_serve_usage();
         return 0;
     }
+    if (opt.run_doctor) {
+        const PreflightReport r = run_preflight_checks(opt.ecfg.device_id, true);
+        print_preflight_report(r, stdout);
+        return r.gpu_ok ? 0 : 1;
+    }
+    if (opt.list_models) {
+        const PreflightReport r = run_preflight_checks(opt.ecfg.device_id, true);
+        const auto models = discover_local_models();
+        print_discovered_models(models, r.vram_total_gib, stdout);
+        return 0;
+    }
+    if (opt.init_config) {
+        std::string model_p = opt.model_dir;
+        std::string alias = opt.scfg.model_id;
+        int port = opt.scfg.port;
+        std::string preset = opt.preset.empty() ? "auto" : opt.preset;
+        std::string api_key;
+        if (opt.interactive) {
+            const auto models = discover_local_models();
+            if (!models.empty()) {
+                std::fprintf(stderr, "Discovered local models:\n");
+                for (size_t i = 0; i < models.size(); ++i) {
+                    std::fprintf(stderr, "  [%zu] %s (%.2f GiB)\n", i + 1, models[i].path.c_str(), models[i].weight_gib);
+                }
+            }
+            auto ask = [](const char* prompt, const std::string& def) -> std::string {
+                std::fprintf(stderr, "%s [%s]: ", prompt, def.c_str());
+                std::string line;
+                if (!std::getline(std::cin, line) || line.empty()) return def;
+                return line;
+            };
+            std::string m_in = ask("Model path or index", model_p.empty() && !models.empty() ? "1" : model_p);
+            if (!m_in.empty() && std::isdigit(static_cast<unsigned char>(m_in[0]))) {
+                size_t idx = std::stoul(m_in);
+                if (idx >= 1 && idx <= models.size()) model_p = models[idx - 1].path;
+                else model_p = m_in;
+            } else if (!m_in.empty()) {
+                model_p = m_in;
+            }
+            alias = ask("Model alias", alias);
+            port = std::stoi(ask("HTTP port", std::to_string(port)));
+            preset = ask("Preset (auto/balanced/long-context/low-vram)", preset);
+            api_key = ask("Optional API key (blank for none)", api_key);
+        }
+        const std::string cfg_txt = format_init_config_json(model_p, alias, port, preset, api_key);
+        std::fwrite(cfg_txt.data(), 1, cfg_txt.size(), stdout);
+        return 0;
+    }
+    if (opt.install_service) {
+        std::error_code ec;
+        std::string bin_path = std::filesystem::weakly_canonical(argv[0], ec).string();
+        if (bin_path.empty()) bin_path = argv[0];
+        std::string cfg_path = opt.config_path;
+        if (cfg_path.empty()) {
+            const char* home = std::getenv("HOME");
+            cfg_path = (home && home[0]) ? (std::string(home) + "/.config/nefon/nefon.json") : "nefon.json";
+        }
+        std::string unit_path, err;
+        if (!install_systemd_user_service(bin_path, cfg_path, unit_path, err)) {
+            std::fprintf(stderr, "Error: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("Installed %s\nNext steps:\n"
+                    "  systemctl --user daemon-reload\n"
+                    "  systemctl --user enable --now nefon-serve\n",
+                    unit_path.c_str());
+        return 0;
+    }
 
     SignalWatcher sig_watcher;
     for (const auto& flag : opt.unknown_flags) {
@@ -115,7 +202,103 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const PreflightReport startup_pf = run_preflight_checks(opt.ecfg.device_id, true);
+    print_startup_warnings(startup_pf, stderr);
+
+    MemorySplitPlan auto_split;
+    const bool need_split = (opt.preset == "auto" || !opt.save_preset_path.empty() || opt.dry_run);
+    if (need_split) {
+        const auto insp = inspect_model_dir(opt.model_dir);
+        const char* home = std::getenv("HOME");
+        const std::string spill_dir = (home && home[0]) ? (std::string(home) + "/.cache/nefon/spill") : "";
+        const double disk_free = get_free_disk_gib(spill_dir);
+        auto_split = plan_auto_memory_split(
+            insp.weight_gib, insp.companion_gib,
+            startup_pf.vram_free_gib, startup_pf.ram_avail_gib, disk_free,
+            opt.scfg.max_context_override,
+            opt.kv_cache_explicit ? opt.ecfg.kv_cache_mode : std::string{},
+            spill_dir);
+    }
+
+    if (!opt.preset.empty()) {
+        double detected_vram_gib = startup_pf.vram_total_gib;
+        const std::string requested_preset = opt.preset;
+        apply_serve_preset(opt, detected_vram_gib);
+        if (requested_preset == "auto") {
+            apply_memory_split_plan(auto_split, opt);
+        }
+        const std::string resolved_preset =
+            (requested_preset == "auto")
+                ? ((detected_vram_gib > 0.0 && detected_vram_gib <= 17.5) ? "low-vram" : "balanced")
+                : requested_preset;
+        if (!resolved_preset.empty()) {
+            std::fprintf(stderr, "[nefon-serve] Applied preset '%s'", resolved_preset.c_str());
+            if (requested_preset == "auto" && detected_vram_gib > 0.0) {
+                std::fprintf(stderr, " (auto-detected %.1f GiB VRAM, %.1f GiB RAM)",
+                             detected_vram_gib, startup_pf.ram_avail_gib);
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+
     apply_serve_cli_env(opt);
+
+    if (!opt.save_preset_path.empty()) {
+        apply_memory_split_plan(auto_split, opt);
+        print_memory_split_plan(auto_split, stdout);
+        const std::string json_txt = format_memory_split_preset_json(opt, auto_split);
+        std::filesystem::path sp_path(opt.save_preset_path);
+        if (sp_path.has_parent_path()) {
+            std::error_code ec;
+            std::filesystem::create_directories(sp_path.parent_path(), ec);
+        }
+        std::ofstream ofs(opt.save_preset_path);
+        if (!ofs) {
+            std::fprintf(stderr, "Error: cannot write preset file '%s'\n", opt.save_preset_path.c_str());
+            return 1;
+        }
+        ofs.write(json_txt.data(), static_cast<std::streamsize>(json_txt.size()));
+        ofs.close();
+        std::printf("Saved editable preset to %s\nLoad with:\n  nefon-serve --config %s\n",
+                    opt.save_preset_path.c_str(), opt.save_preset_path.c_str());
+        return 0;
+    }
+
+    if (opt.inspect_model) {
+        const auto insp = inspect_model_dir(opt.model_dir);
+        std::printf("=== nefon-serve --inspect-model ===\n");
+        std::printf("Path:        %s (%s)\n", insp.path.c_str(), insp.format.empty() ? "unknown" : insp.format.c_str());
+        if (!insp.model_type.empty()) std::printf("Model type:  %s\n", insp.model_type.c_str());
+        if (insp.max_position_embeddings > 0) std::printf("Max pos emb: %d\n", insp.max_position_embeddings);
+        std::printf("Weights:     %.2f GiB\n", insp.weight_gib);
+        std::printf("Companions:  %zu file(s) (%.2f GiB)\n", insp.companions.size(), insp.companion_gib);
+        for (const auto& c : insp.companions) {
+            std::printf("  - %s\n", c.c_str());
+        }
+        return 0;
+    }
+
+    if (opt.dry_run) {
+        const auto plan = estimate_model_vram_plan(
+            opt.model_dir, opt.ecfg.kv_cache_mode, opt.scfg.max_context_override,
+            startup_pf.vram_free_gib, startup_pf.vram_total_gib);
+        std::printf("=== nefon-serve --dry-run VRAM plan ===\n");
+        std::printf("Model:         %s (%.2f GiB weights on disk)\n",
+                    opt.model_dir.c_str(), plan.weight_gib);
+        if (plan.companion_gib > 0.0) {
+            std::printf("Companions:    %.2f GiB (drafter/mmproj)\n", plan.companion_gib);
+        }
+        std::printf("KV cache mode: %s (est. %.2f GiB @ %d ctx)\n",
+                    opt.ecfg.kv_cache_mode.empty() ? "int8" : opt.ecfg.kv_cache_mode.c_str(),
+                    plan.kv_est_gib,
+                    opt.scfg.max_context_override > 0 ? opt.scfg.max_context_override : 131072);
+        std::printf("Scratch/arena: ~%.2f GiB\n", plan.scratch_gib);
+        std::printf("Total est.:    %.2f GiB (GPU free: %.2f / %.2f GiB) -> %s\n",
+                    plan.total_est_gib, plan.vram_free_gib, plan.vram_total_gib,
+                    plan.fits_free_vram ? "FITS" : "EXCEEDS FREE VRAM");
+        print_memory_split_plan(auto_split, stdout);
+        return (plan.fits_free_vram || auto_split.fits_with_offload) ? 0 : 1;
+    }
 
     try {
         const ModelArch arch = detect_model_arch(opt.model_dir);
@@ -163,6 +346,8 @@ int main(int argc, char** argv) {
             if (opt.scfg.model_dir.empty()) opt.scfg.model_dir = opt.model_dir;
             dsv41::Dsv41HttpServer server(engine, engine.tokenizer(), opt.scfg);
             g_dsv41_server.store(&server, std::memory_order_release);
+            print_startup_banner(opt, "deepseek-v4.1", dopt.max_seq_len,
+                                 dopt.enable_dspark ? "dspark" : "none", dopt.enable_photon);
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -300,6 +485,9 @@ int main(int argc, char** argv) {
             }
             muse_glimmer::MuseGlimmerHttpServer server(engine, tok, opt.scfg, dflash_ptr, mtp1_ptr);
             g_muse_glimmer_server.store(&server, std::memory_order_release);
+            print_startup_banner(opt, "muse-glimmer", engine.max_seq_len(),
+                                 mtp1_ptr ? "dflash2+mtp1" : (dflash_ptr ? "dflash2" : "none"),
+                                 engine.photon_enabled());
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -424,6 +612,9 @@ int main(int argc, char** argv) {
                                                 std::move(qwen38_session_file), std::move(mmproj_path),
                                                 std::move(vision_tower));
             g_qwen4exp_server.store(&server, std::memory_order_release);
+            print_startup_banner(opt, "qwen4exp", engine.max_seq_len(),
+                                 draft_ptr ? "dfly2" : "none",
+                                 opt.prefill_profile != "default" && opt.prefill_profile != "lossless");
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -607,6 +798,9 @@ int main(int argc, char** argv) {
                                       opt.prefill_profile == "photon-dsa-fast");
             inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu, std::move(session_file), ink2_photon);
             g_inkling2_server.store(&server, std::memory_order_release);
+            print_startup_banner(opt, "inkling2", static_cast<int>(engine.max_seq_len()),
+                                 dflash2_ptr ? "dflash2" : (dspark_ptr ? "dspark" : "none"),
+                                 ink2_photon);
 #if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
 #endif
@@ -640,6 +834,7 @@ int main(int argc, char** argv) {
         opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
         OpenAiHttpServer server(engine, tok, opt.scfg, std::move(vision_tower));
         g_server.store(&server, std::memory_order_release);
+        print_startup_banner(opt, "qwen4", engine.total_context_capacity(), "gaad/mtp", false);
 #if !defined(_WIN32)
         std::signal(SIGPIPE, SIG_IGN);
 #endif

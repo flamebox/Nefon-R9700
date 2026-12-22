@@ -1,4 +1,5 @@
 #include "inkling2_http_server.hpp"
+#include "http_common.hpp"
 #include "web_tools.hpp"
 #include <algorithm>
 #include <chrono>
@@ -2003,7 +2004,7 @@ void Inkling2HttpServer::run() {
     };
     svr.Get("/", serve_web_ui);
     svr.Get("/ui", serve_web_ui);
-    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
+    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled, cfg_.ext_tools_path);
 
     svr.Get("/api/stats", [this, kv_mode_name](const httplib::Request&, httplib::Response& res) {
         (void)cudaSetDevice(cfg_.device_id);
@@ -2060,7 +2061,8 @@ void Inkling2HttpServer::run() {
                 {"spec_accepted", total_spec_accepted_.load(std::memory_order_relaxed)}
             }},
             {"active", telemetry_.active_json()},
-            {"recent", telemetry_.recent_json()}
+            {"recent", telemetry_.recent_json()},
+            {"history_buckets", telemetry_.history_buckets_json()}
         };
         res.set_content(j.dump(), "application/json");
     });
@@ -2138,6 +2140,12 @@ void Inkling2HttpServer::run() {
         };
         res.set_content(body.dump(), "application/json");
     });
+    http_common::register_model_detail_endpoint(svr, cfg_.model_id, static_cast<int>(engine_.max_seq_len()), "nefon-inkling2");
+    http_common::register_tokenize_endpoints(svr, tok_);
+    static std::atomic<uint64_t> ink2_qdepth{0};
+    static http_common::LogRingBuffer ink2_log_ring{128};
+    http_common::register_queue_and_logs_endpoints(
+        svr, ink2_qdepth, ink2_log_ring, [this]() { return telemetry_.active_json().value("busy", false); });
 
     svr.Post("/v1/chat/completions", [this](const httplib::Request& req, httplib::Response& res) {
         nlohmann::json body;
@@ -2268,6 +2276,9 @@ void Inkling2HttpServer::run() {
                     {"avg_accepted", avg_acc}
                 }}
             };
+            http_common::set_nefon_telemetry_headers(
+                res, gen.prefix_hit, gen.prefix_hit > 0 ? "hit" : "miss",
+                gen.spec_accepted_total, gen.spec_steps);
             res.set_content(resp.dump(), "application/json");
             return;
         }
@@ -2333,7 +2344,8 @@ void Inkling2HttpServer::run() {
                     {"usage", {
                         {"prompt_tokens", prompt_ids.size()},
                         {"completion_tokens", gen.gen_ids.size()},
-                        {"total_tokens", prompt_ids.size() + gen.gen_ids.size()}
+                        {"total_tokens", prompt_ids.size() + gen.gen_ids.size()},
+                        {"prompt_tokens_details", {{"cached_tokens", gen.prefix_hit}}}
                     }},
                     {"timings", {
                         {"prompt_ms", gen.prefill_ms},
@@ -2496,9 +2508,13 @@ void Inkling2HttpServer::run() {
                 {"stop_sequence", gen.matched_stop_sequence.empty() ? nlohmann::json(nullptr) : nlohmann::json(gen.matched_stop_sequence)},
                 {"usage", {
                     {"input_tokens", prompt_ids.size()},
-                    {"output_tokens", gen.gen_ids.size()}
+                    {"output_tokens", gen.gen_ids.size()},
+                    {"cache_read_input_tokens", gen.prefix_hit}
                 }}
             };
+            http_common::set_nefon_telemetry_headers(
+                res, gen.prefix_hit, gen.prefix_hit > 0 ? "hit" : "miss",
+                gen.spec_accepted_total, gen.spec_steps);
             res.set_content(resp.dump(), "application/json");
             return;
         }

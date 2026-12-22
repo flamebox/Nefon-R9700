@@ -994,4 +994,23 @@ struct AdaptiveSpecController {
     }
 };
 
+inline std::string classify_prefix_miss_reason(
+    size_t hist_size,
+    size_t raw_lcp,
+    size_t prefix_hit,
+    bool swa_clamped,
+    bool photon_cleared,
+    bool reuse_failed,
+    bool session_switched = false)
+{
+    if (prefix_hit > 0) {
+        return swa_clamped ? "swa_window_miss" : "hit";
+    }
+    if (hist_size == 0) return "cold_empty";
+    if (session_switched) return "session_switched";
+    if (photon_cleared) return "photon_min_tokens";
+    if (reuse_failed) return "swa_window_miss";
+    return "mismatch_at_" + std::to_string(raw_lcp);
+}
+
 } // namespace hf

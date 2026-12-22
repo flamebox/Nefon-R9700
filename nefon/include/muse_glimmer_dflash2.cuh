@@ -37,7 +37,7 @@ public:
     // Draft `block_size_ - 1` (15) tokens after `anchor_tok` at `past_len`.
     // Writes `[anchor_tok, d1, ..., d15]` into `out_block` (`block_size_` elements).
     // If `mtp1_override >= 0`, `out_block[1]` is overridden with `mtp1_override`.
-    void draft_block(int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override = -1);
+    void draft_block(int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override = -1, int64_t* out_top2_01 = nullptr);
 
     bool is_initialized() const { return initialized_; }
     int block_size() const { return block_size_; }
@@ -50,6 +50,8 @@ private:
         uint32_t type = 0;
         int rows      = 0;
         int cols      = 0;
+        bool is_q4k_t16 = false;
+        bool is_q4k_t16_kmaj = false;
     };
 
     struct LayerWeights {
@@ -122,6 +124,7 @@ private:
     float* d_ffn_up_     = nullptr; // [16, 19968]
     float* d_logits_     = nullptr; // [15, vocab_size]
     int32_t* d_argmax_   = nullptr; // [15]
+    int32_t* d_top2_     = nullptr; // [4] (row0_top1, row0_top2, row1_top1, row1_top2)
     int8_t* d_x_i8_      = nullptr; // [16, max(H, QD, FF)]
     int8_t* d_y_i8_      = nullptr; // [16, FF]
     float* d_x_scale_    = nullptr; // [16, max(H, QD, FF)/32]

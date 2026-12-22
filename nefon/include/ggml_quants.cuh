@@ -191,6 +191,73 @@ bool launch_ggml_q4k_pair_q8_in(
     const int8_t* x_i8, const float* x_scale, const float* x_sum,
     float* y0_f32, float* y1_f32, int M, int N, int K, cudaStream_t stream);
 
+// Fused 4-projection Q4_K x Q8_32 linear sharing (x_i8, x_scale, x_sum) across arbitrary N[0..3].
+bool launch_ggml_q4k_quad_q8_in(
+    const void* W0_dev, const void* W1_dev, const void* W2_dev, const void* W3_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
+    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream);
+
+// Repack standard Q4_K [N, K] into 32-row coalesced tile-interleaved Q4K_T32 (exact same byte size).
+bool launch_ggml_q4k_repack_t32(
+    const void* src_q4k, void* dst_t32,
+    int N, int K, cudaStream_t stream);
+
+bool launch_ggml_q4k_t32_linear_q8_in(
+    const void* W_t32_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y_f32, int M, int N, int K, cudaStream_t stream);
+
+bool launch_ggml_q4k_t32_quad_q8_in(
+    const void* W0_dev, const void* W1_dev, const void* W2_dev, const void* W3_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
+    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream);
+
+bool launch_ggml_q4k_t32_gate_up_silu_q8_in(
+    const void* W_gate_t32, const void* W_up_t32,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    int M, int N, int K, cudaStream_t stream);
+
+void launch_ggml_q4k_t32_linear_bf16_in(
+    const void* W_t32_dev, const __nv_bfloat16* x_bf16_buf, float* y_f32,
+    int M, int N, int K,
+    __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
+    __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas, cudaStream_t stream);
+
+// Repack standard Q4_K [N, K] into 16-row coalesced tile-interleaved Q4K_T16 (exact same byte size).
+bool launch_ggml_q4k_repack_t16(
+    const void* src_q4k, void* dst_t16,
+    int N, int K, cudaStream_t stream, bool kmaj = false);
+
+bool launch_ggml_q4k_t16_linear_q8_in(
+    const void* W_t16_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y_f32, int M, int N, int K, cudaStream_t stream, bool kmaj = false);
+
+bool launch_ggml_q4k_t16_quad_q8_in(
+    const void* W0_dev, const void* W1_dev, const void* W2_dev, const void* W3_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y0_f32, float* y1_f32, float* y2_f32, float* y3_f32,
+    int M, int N0, int N1, int N2, int N3, int K, cudaStream_t stream, bool kmaj = false);
+
+bool launch_ggml_q4k_t16_gate_up_silu_q8_in(
+    const void* W_gate_t16, const void* W_up_t16,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    int M, int N, int K, cudaStream_t stream, bool kmaj = false);
+
+void launch_ggml_q4k_t16_linear_bf16_in(
+    const void* W_t16_dev, const __nv_bfloat16* x_bf16_buf, float* y_f32,
+    int M, int N, int K,
+    __nv_bfloat16* w_bf16_scratch, size_t w_bf16_scratch_elems,
+    __nv_bfloat16* y_bf16_scratch, cublasHandle_t cublas, cudaStream_t stream, bool kmaj = false);
+
+void launch_ggml_q4k_t16_embed_lookup(
+    const void* W_t16_dev, const int32_t* d_token_ids,
+    float* out_f32, int M, int N, int K, cudaStream_t stream, bool kmaj = false);
+
 bool launch_ggml_q4k_gate_up_silu_q8_in(
     const void* W_gate, const void* W_up,
     const int8_t* x_i8, const float* x_scale, const float* x_sum,

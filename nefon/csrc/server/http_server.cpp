@@ -1,7 +1,9 @@
 #include "http_server.hpp"
+#include "http_common.hpp"
 #include "server_helpers.hpp"
 #include "think_budget.hpp"
 #include "gaad_lite_drafter.hpp"
+#include "constrained_decoding_server.hpp"
 #ifndef NEFON_VERSION
 #define NEFON_VERSION "dev"
 #endif
@@ -1192,7 +1194,7 @@ void OpenAiHttpServer::run() {
     };
     svr.Get("/", serve_web_ui);
     svr.Get("/ui", serve_web_ui);
-    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
+    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled, cfg_.ext_tools_path);
 
     svr.Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
         (void)cudaSetDevice(cfg_.device_id);
@@ -1274,7 +1276,8 @@ void OpenAiHttpServer::run() {
                 {"spec_accepted", s.spec_accepted.load()}
             }},
             {"active", telemetry_.active_json()},
-            {"recent", telemetry_.recent_json()}
+            {"recent", telemetry_.recent_json()},
+            {"history_buckets", telemetry_.history_buckets_json()}
         };
         res.set_content(j.dump(), "application/json");
     });
@@ -1443,6 +1446,12 @@ void OpenAiHttpServer::run() {
             static_cast<int64_t>(std::time(nullptr)));
         res.set_content(j.dump(), "application/json");
     });
+    http_common::register_model_detail_endpoint(svr, cfg_.model_id, effective_max_ctx(), "nefon");
+    http_common::register_tokenize_endpoints(svr, tok_);
+    static std::atomic<uint64_t> q4_qdepth{0};
+    static http_common::LogRingBuffer q4_log_ring{128};
+    http_common::register_queue_and_logs_endpoints(
+        svr, q4_qdepth, q4_log_ring, [this]() { return busy_.load(); });
 
     svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
         Hash128 req_tenant_salt{};
@@ -1540,11 +1549,13 @@ void OpenAiHttpServer::run() {
         std::vector<int64_t> forced_tool_ids;
         std::string forced_tool_text;
         bool prefill_forced_tool = false;
+        auto cg = std::make_shared<ConstrainedDecoding>();
         try {
             tool_choice = parse_tool_choice(body, tools, /*is_anthropic=*/false);
             apply_tool_choice_to_tools(tool_choice, tools);
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
+            cg->configure(tok_, body, tools, tool_choice, start_in_think);
             nlohmann::json render_msgs = body["messages"];
             if (count_visual_blocks(body["messages"]) > 0) {
                 if (!vision_ || !vision_->loaded()) throw VisionUnavailable{};
@@ -1618,6 +1629,7 @@ void OpenAiHttpServer::run() {
             const bool can_batch = (scheduler_ != nullptr) &&
                                    (engine_.max_batch_slots() > 1) &&
                                    !has_visuals &&
+                                   !cg->active() &&
                                    forced_tool_ids.empty() &&
                                    (think_limit(cfg_.think_budget, client_think, max_tokens) == 0) &&
                                    (static_cast<int>(prompt_ids.size()) + max_tokens + 16 <= engine_.slot_kv_cap());
@@ -1733,7 +1745,11 @@ void OpenAiHttpServer::run() {
                         }}
                     };
                     res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(prefix_first_diff));
-                    res.set_content(resp.dump(), "application/json");
+                    http_common::set_nefon_telemetry_headers(
+                        res, restored > 0 ? static_cast<size_t>(restored) : 0,
+                        restored > 0 ? "hit" : ("mismatch_at_" + std::to_string(prefix_first_diff)),
+                        static_cast<uint64_t>(spec_accepted), static_cast<uint64_t>(spec_steps));
+                    res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
                     record_request(job->prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                    spec_steps, spec_accepted, m1_steps + batch_steps, finish_reason, false, 0,
                                    rseq, "openai", false);
@@ -1798,6 +1814,7 @@ void OpenAiHttpServer::run() {
                     ++out_tokens;
                     telemetry_.add_output_tokens(1);
                     think.observe(tok_id);
+                    cg->observe(tok_id);
                     force_tool.observe(tok_id);
                     if (tok_.is_stop_token(tok_id)) {
                         finish_reason = "stop";
@@ -1817,7 +1834,7 @@ void OpenAiHttpServer::run() {
                     return out_tokens < max_tokens;
                 };
 
-                int64_t first_id = engine_.sample_token_gpu(sp, 0);
+                int64_t first_id = cg->sample_next(engine_, sp, 0);
                 auto t_prefill = std::chrono::steady_clock::now();
                 bool cont = emit_token(first_id);
                 uint64_t step_ctr = 1;
@@ -1844,12 +1861,12 @@ void OpenAiHttpServer::run() {
                     const int gaad_room = max_ctx - engine_.seq_len() - 1;
                     const int64_t gaad_pos = engine_.seq_len();
                     std::vector<int64_t> gaad_draft;
-                    if (gaad_lite_on && gaad_room >= 1) {
+                    if (gaad_lite_on && !cg->active() && gaad_room >= 1) {
                         gaad_draft = gaad_drafter.draft(acc_content,
                             std::min(gaad_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
                     }
                     const int64_t spec_stop = gaad_lite_on ? force_tool.stop_token() : -1;
-                    const bool can_spec = (gaad_lite_on || !force_tool.active()) &&
+                    const bool can_spec = (gaad_lite_on || !force_tool.active()) && !cg->active() &&
                                           (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                     if (!gaad_draft.empty()) {
                         auto r = engine_.decode_step_speculative_external(pending, gaad_draft.data(),
@@ -1874,7 +1891,7 @@ void OpenAiHttpServer::run() {
                         spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                     } else {
                         engine_.forward_tokens(&pending, 1, true);
-                        pending = engine_.sample_token_gpu(sp, step_ctr++);
+                        pending = cg->sample_next(engine_, sp, step_ctr++);
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         const bool had_oh = engine_.consume_step_overhead();
                         cont = emit_token(pending);
@@ -1940,8 +1957,13 @@ void OpenAiHttpServer::run() {
                         {"avg_accepted", spec.total_spec_steps > 0 ? double(spec.total_accepted) / spec.total_spec_steps : 0.0}
                     }}
                 };
-                res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(last_prefix_first_diff_.load(std::memory_order_relaxed)));
-                res.set_content(resp.dump(), "application/json");
+                const int pfd = last_prefix_first_diff_.load(std::memory_order_relaxed);
+                res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(pfd));
+                http_common::set_nefon_telemetry_headers(
+                    res, restored > 0 ? static_cast<size_t>(restored) : 0,
+                    restored > 0 ? "hit" : ("mismatch_at_" + std::to_string(pfd)),
+                    static_cast<uint64_t>(spec.total_accepted), static_cast<uint64_t>(spec.total_spec_steps));
+                res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used,
                                rseq, "openai", false);
@@ -1978,6 +2000,7 @@ void OpenAiHttpServer::run() {
                 const bool can_batch = (scheduler_ != nullptr) &&
                                        (engine_.max_batch_slots() > 1) &&
                                        !has_visuals_stream &&
+                                       !cg->active() &&
                                        sp_forced_ids->empty() &&
                                        (think_limit(cfg_.think_budget, client_think, max_tokens) == 0) &&
                                        (static_cast<int>(sp_prompt->size()) + max_tokens + 16 <= engine_.slot_kv_cap());
@@ -2019,7 +2042,7 @@ void OpenAiHttpServer::run() {
                         sse_buf.reserve(4096);
                         auto queue_sse = [&](const nlohmann::json& chunk) {
                             sse_buf += "data: ";
-                            sse_buf += chunk.dump();
+                            sse_buf += chunk.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                             sse_buf += "\n\n";
                         };
                         auto flush_sse = [&]() {
@@ -2228,7 +2251,7 @@ void OpenAiHttpServer::run() {
                     sse_buf.reserve(4096);
                     auto queue_sse = [&](const nlohmann::json& chunk) {
                         sse_buf += "data: ";
-                        sse_buf += chunk.dump();
+                        sse_buf += chunk.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                         sse_buf += "\n\n";
                     };
                     auto flush_sse = [&]() {
@@ -2317,6 +2340,7 @@ void OpenAiHttpServer::run() {
                         ++out_tokens;
                         telemetry_.add_output_tokens(1);
                         think.observe(tok_id);
+                        cg->observe(tok_id);
                         force_tool.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) {
                             finish_reason = "stop";
@@ -2352,7 +2376,7 @@ void OpenAiHttpServer::run() {
                         return out_tokens < max_tokens;
                     };
 
-                    int64_t first_id = engine_.sample_token_gpu(sp, 0);
+                    int64_t first_id = cg->sample_next(engine_, sp, 0);
                     bool cont = emit_sse_tok(first_id);
                     flush_sse();
                     uint64_t step_ctr = 1;
@@ -2376,12 +2400,12 @@ void OpenAiHttpServer::run() {
                         const int gaad_room = max_ctx - engine_.seq_len() - 1;
                         const int64_t gaad_pos = engine_.seq_len();
                         std::vector<int64_t> gaad_draft;
-                        if (gaad_lite_on && gaad_room >= 1) {
+                        if (gaad_lite_on && !cg->active() && gaad_room >= 1) {
                             gaad_draft = gaad_drafter.draft(gaad_content,
                                 std::min(gaad_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
                         }
                         const int64_t spec_stop = gaad_lite_on ? force_tool.stop_token() : -1;
-                        const bool can_spec = (gaad_lite_on || !force_tool.active()) &&
+                        const bool can_spec = (gaad_lite_on || !force_tool.active()) && !cg->active() &&
                                               (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                         if (!gaad_draft.empty()) {
                             auto r = engine_.decode_step_speculative_external(pending, gaad_draft.data(),
@@ -2408,7 +2432,7 @@ void OpenAiHttpServer::run() {
                             spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                         } else {
                             engine_.forward_tokens(&pending, 1, true);
-                            pending = engine_.sample_token_gpu(sp, step_ctr++);
+                            pending = cg->sample_next(engine_, sp, step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             const bool had_oh = engine_.consume_step_overhead();
                             cont = emit_sse_tok(pending);
@@ -2610,6 +2634,7 @@ void OpenAiHttpServer::run() {
         std::vector<int64_t> forced_tool_ids;
         std::string forced_tool_text;
         bool prefill_forced_tool = false;
+        auto cg = std::make_shared<ConstrainedDecoding>();
         std::vector<float> visual_rows;
         std::vector<VisualGrid> visual_grids;
         std::vector<VisualAttachmentKey> visual_keys;
@@ -2630,6 +2655,7 @@ void OpenAiHttpServer::run() {
             apply_tool_choice_to_tools(tool_choice, tools);
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
+            cg->configure(tok_, body, tools, tool_choice, start_in_think);
             prompt_ids = chat_.render_tokens(render_msgs, tools, copts);
             if (tool_choice.forces_tool()) {
                 forced_tool_text = tool_choice.forced_prefix();
@@ -2732,6 +2758,7 @@ void OpenAiHttpServer::run() {
                     ++out_tokens;
                     telemetry_.add_output_tokens(1);
                     think.observe(tok_id);
+                    cg->observe(tok_id);
                     force_tool.observe(tok_id);
                     if (tok_.is_stop_token(tok_id)) {
                         stop_reason = "end_turn";
@@ -2750,7 +2777,7 @@ void OpenAiHttpServer::run() {
                     return out_tokens < max_tokens;
                 };
 
-                int64_t first_id = engine_.sample_token_gpu(sp, 0);
+                int64_t first_id = cg->sample_next(engine_, sp, 0);
                 auto t_prefill = std::chrono::steady_clock::now();
                 bool cont = emit_token(first_id);
                 uint64_t step_ctr = 1;
@@ -2772,12 +2799,12 @@ void OpenAiHttpServer::run() {
                     const int gaad_room = max_ctx - engine_.seq_len() - 1;
                     const int64_t gaad_pos = engine_.seq_len();
                     std::vector<int64_t> gaad_draft;
-                    if (gaad_lite_on && gaad_room >= 1) {
+                    if (gaad_lite_on && !cg->active() && gaad_room >= 1) {
                         gaad_draft = gaad_drafter.draft(acc_content,
                             std::min(gaad_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
                     }
                     const int64_t spec_stop = gaad_lite_on ? force_tool.stop_token() : -1;
-                    const bool can_spec = (gaad_lite_on || !force_tool.active()) &&
+                    const bool can_spec = (gaad_lite_on || !force_tool.active()) && !cg->active() &&
                                           (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                     if (!gaad_draft.empty()) {
                         auto r = engine_.decode_step_speculative_external(pending, gaad_draft.data(),
@@ -2798,7 +2825,7 @@ void OpenAiHttpServer::run() {
                         spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                     } else {
                         engine_.forward_tokens(&pending, 1, true);
-                        pending = engine_.sample_token_gpu(sp, step_ctr++);
+                        pending = cg->sample_next(engine_, sp, step_ctr++);
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                         const bool had_oh = engine_.consume_step_overhead();
                         cont = emit_token(pending);
@@ -2878,8 +2905,13 @@ void OpenAiHttpServer::run() {
                         {"output_tokens", out_tokens}
                     }}
                 };
-                res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(last_prefix_first_diff_.load(std::memory_order_relaxed)));
-                res.set_content(resp.dump(), "application/json");
+                const int pfd = last_prefix_first_diff_.load(std::memory_order_relaxed);
+                res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(pfd));
+                http_common::set_nefon_telemetry_headers(
+                    res, restored > 0 ? static_cast<size_t>(restored) : 0,
+                    restored > 0 ? "hit" : ("mismatch_at_" + std::to_string(pfd)),
+                    static_cast<uint64_t>(spec.total_accepted), static_cast<uint64_t>(spec.total_spec_steps));
+                res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used,
                                rseq, "anthropic", false);
@@ -2943,7 +2975,7 @@ void OpenAiHttpServer::run() {
                         sse_buf += "event: ";
                         sse_buf += ev_name;
                         sse_buf += "\ndata: ";
-                        sse_buf += payload.dump();
+                        sse_buf += payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                         sse_buf += "\n\n";
                     };
                     auto flush_ev = [&]() {
@@ -3102,6 +3134,7 @@ void OpenAiHttpServer::run() {
                         ++out_tokens;
                         telemetry_.add_output_tokens(1);
                         think.observe(tok_id);
+                        cg->observe(tok_id);
                         force_tool.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) { stop_reason = "end_turn"; return false; }
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
@@ -3128,7 +3161,7 @@ void OpenAiHttpServer::run() {
                         return out_tokens < max_tokens;
                     };
 
-                    int64_t first_id = engine_.sample_token_gpu(sp, 0);
+                    int64_t first_id = cg->sample_next(engine_, sp, 0);
                     bool cont = emit_sse_tok(first_id);
                     flush_ev();
                     uint64_t step_ctr = 1;
@@ -3149,12 +3182,12 @@ void OpenAiHttpServer::run() {
                         const int gaad_room = max_ctx - engine_.seq_len() - 1;
                         const int64_t gaad_pos = engine_.seq_len();
                         std::vector<int64_t> gaad_draft;
-                        if (gaad_lite_on && gaad_room >= 1) {
+                        if (gaad_lite_on && !cg->active() && gaad_room >= 1) {
                             gaad_draft = gaad_drafter.draft(gaad_content,
                                 std::min(gaad_room, GaaDLiteDrafter::kMaxDraftTokens), gaad_pos);
                         }
                         const int64_t spec_stop = gaad_lite_on ? force_tool.stop_token() : -1;
-                        const bool can_spec = (gaad_lite_on || !force_tool.active()) &&
+                        const bool can_spec = (gaad_lite_on || !force_tool.active()) && !cg->active() &&
                                               (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                         if (!gaad_draft.empty()) {
                             auto r = engine_.decode_step_speculative_external(pending, gaad_draft.data(),
@@ -3177,7 +3210,7 @@ void OpenAiHttpServer::run() {
                             spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
                         } else {
                             engine_.forward_tokens(&pending, 1, true);
-                            pending = engine_.sample_token_gpu(sp, step_ctr++);
+                            pending = cg->sample_next(engine_, sp, step_ctr++);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                             const bool had_oh = engine_.consume_step_overhead();
                             cont = emit_sse_tok(pending);

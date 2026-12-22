@@ -470,6 +470,7 @@ void MuseGlimmerDFlash2::init(const std::string& gguf_path, MuseGlimmerEngine& t
     d_ffn_up_    = arena_.alloc_typed<float>(size_t(B) * size_t(FF), "df2_fu", 256);
     d_logits_    = arena_.alloc_typed<float>(size_t(B - 1) * size_t(target_->logits_stride()), "df2_log", 256);
     d_argmax_    = arena_.alloc_typed<int32_t>(size_t(B), "df2_arg", 256);
+    d_top2_      = arena_.alloc_typed<int32_t>(4, "df2_top2", 256);
 
     d_x_bf16_    = arena_.alloc_typed<__nv_bfloat16>(size_t(max_tap_m) * size_t(max_act), "df2_xbf16", 256);
     d_y_bf16_    = arena_.alloc_typed<__nv_bfloat16>(size_t(max_tap_m) * size_t(max_act), "df2_ybf16", 256);
@@ -488,8 +489,44 @@ void MuseGlimmerDFlash2::init(const std::string& gguf_path, MuseGlimmerEngine& t
     // Precompute mask token embedding (weightless RMSNorm per MuseGlimmerTextNormedEmbedding)
     const int32_t m32 = static_cast<int32_t>(mask_id_);
     HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_, &m32, sizeof(int32_t), cudaMemcpyHostToDevice, target_->stream()));
-    ggml_q::launch_ggml_embed_lookup(target_->embed_type(), target_->embed_ptr(), d_tok_, d_mask_embd_, 1, H, target_->stream());
+    if (target_->embed_is_q4k_t16()) {
+        ggml_q::launch_ggml_q4k_t16_embed_lookup(target_->embed_ptr(), d_tok_, d_mask_embd_, 1, target_->config().vocab_size, H, target_->stream(), target_->embed_is_q4k_t16_kmaj());
+    } else {
+        ggml_q::launch_ggml_embed_lookup(target_->embed_type(), target_->embed_ptr(), d_tok_, d_mask_embd_, 1, H, target_->stream());
+    }
     launch_mg_rmsnorm(d_mask_embd_, nullptr, d_mask_embd_, 1, H, rms_eps_, target_->stream());
+
+    if (ggml_q::has_fused_moe_wmma() && std::getenv("NEFON_NO_Q4K_T16") == nullptr) {
+        auto try_repack = [&](QuantWeight& w, bool kmaj) {
+            if (w.ptr == nullptr || w.type != 12u || (w.rows & 15) != 0 || (w.cols & 255) != 0) return;
+            const size_t rb = size_t(w.cols >> 8) * 144ULL;
+            int chunk_rows = std::max(16, int((w_bf16_elems_ * sizeof(__nv_bfloat16)) / rb) & ~15);
+            if (kmaj) {
+                if (chunk_rows < 1024 && w.rows > chunk_rows) return;
+                chunk_rows = std::min(1024, chunk_rows & ~1023);
+                if (chunk_rows == 0) chunk_rows = w.rows;
+            }
+            for (int r0 = 0; r0 < w.rows; r0 += chunk_rows) {
+                const int nr = std::min(chunk_rows, w.rows - r0);
+                uint8_t* p = static_cast<uint8_t*>(w.ptr) + size_t(r0) * rb;
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_w_bf16_, p, size_t(nr) * rb, cudaMemcpyDeviceToDevice, target_->stream()));
+                if (!ggml_q::launch_ggml_q4k_repack_t16(d_w_bf16_, p, nr, w.cols, target_->stream(), kmaj)) return;
+            }
+            w.is_q4k_t16 = true;
+            w.is_q4k_t16_kmaj = kmaj;
+        };
+        const bool use_kmaj = (std::getenv("NEFON_NO_Q4K_KMAJ") == nullptr);
+        try_repack(w_fc_, use_kmaj);
+        for (auto& lw : layers_) {
+            try_repack(lw.attn_conv_proj, use_kmaj);
+            try_repack(lw.ffn_conv_proj, use_kmaj);
+            try_repack(lw.wq, use_kmaj);
+            try_repack(lw.wo, use_kmaj);
+            try_repack(lw.ffn_gate, use_kmaj);
+            try_repack(lw.ffn_up, use_kmaj);
+            try_repack(lw.ffn_down, use_kmaj);
+        }
+    }
 
     arena_.freeze();
     HF_CUDA_CHECK(cudaStreamSynchronize(target_->stream()));
@@ -566,10 +603,14 @@ void MuseGlimmerDFlash2::accept_context(int past_len, int M_acc, const float* d_
     const int KVD = n_kv_heads_ * head_dim_;
 
     mg_df2_gather_taps_kernel<<<M_acc, 256, 0, stream>>>(d_taps, d_taps_cat_, M_acc, taps_stride, H);
-    const bool use_q8in = (M_acc >= 4 && M_acc <= 16 && (H & 255) == 0 && std::getenv("NEFON_NO_Q8IN") == nullptr);
+    const bool use_q8in = (M_acc >= 1 && M_acc <= 16 && (H & 255) == 0 && std::getenv("NEFON_NO_Q8IN") == nullptr);
     if (use_q8in && w_fc_.type == 12) {
         launch_mg_f32_to_i8(d_taps_cat_, d_x_i8_, d_x_scale_, d_x_sum_, M_acc, 5 * H, stream);
-        ggml_q::launch_ggml_q4k_linear_q8_in(w_fc_.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ctx_x_, M_acc, H, 5 * H, stream);
+        if (w_fc_.is_q4k_t16) {
+            ggml_q::launch_ggml_q4k_t16_linear_q8_in(w_fc_.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ctx_x_, M_acc, H, 5 * H, stream, w_fc_.is_q4k_t16_kmaj);
+        } else {
+            ggml_q::launch_ggml_q4k_linear_q8_in(w_fc_.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ctx_x_, M_acc, H, 5 * H, stream);
+        }
     } else {
         ggml_q::launch_ggml_linear(w_fc_.type, w_fc_.ptr, d_taps_cat_, d_ctx_x_, M_acc, H, 5 * H,
                                    d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
@@ -598,7 +639,7 @@ void MuseGlimmerDFlash2::accept_context(int past_len, int M_acc, const float* d_
     ctx_pos_ = past_len + M_acc;
 }
 
-void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override) {
+void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override, int64_t* out_top2_01) {
     out_block[0] = anchor_tok;
     cudaStream_t stream = target_->stream();
     cublasHandle_t cublas = target_->cublas();
@@ -618,9 +659,17 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
     if (use_graph && draft_graph_ != nullptr) {
         HF_CUDA_CHECK(cudaGraphLaunch(draft_graph_, stream));
         int32_t h_arg[32] = {};
+        int32_t h_top2[4] = {-1, -1, -1, -1};
         HF_CUDA_CHECK(cudaMemcpyAsync(h_arg, d_argmax_, size_t(B - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        if (out_top2_01 != nullptr) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_top2, d_top2_, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        }
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
         for (int i = 0; i < B - 1; ++i) out_block[i + 1] = h_arg[i];
+        if (mtp1_override >= 0 && B >= 2) out_block[1] = mtp1_override;
+        if (out_top2_01 != nullptr) {
+            for (int i = 0; i < 4; ++i) out_top2_01[i] = h_top2[i];
+        }
         return;
     }
 
@@ -631,7 +680,11 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
 
     const bool use_q8in = (B >= 4 && B <= 16 && (H & 255) == 0 && std::getenv("NEFON_NO_Q8IN") == nullptr);
     const int32_t* d_plen_arg = use_graph ? d_past_len_ : nullptr;
-    ggml_q::launch_ggml_embed_lookup(target_->embed_type(), target_->embed_ptr(), d_tok_, d_res_, 1, H, stream);
+    if (target_->embed_is_q4k_t16()) {
+        ggml_q::launch_ggml_q4k_t16_embed_lookup(target_->embed_ptr(), d_tok_, d_res_, 1, target_->config().vocab_size, H, stream, target_->embed_is_q4k_t16_kmaj());
+    } else {
+        ggml_q::launch_ggml_embed_lookup(target_->embed_type(), target_->embed_ptr(), d_tok_, d_res_, 1, H, stream);
+    }
     launch_mg_rmsnorm(d_res_, nullptr, d_res_, 1, H, rms_eps_, stream);
     mg_df2_init_block_x_kernel<<<B, 256, 0, stream>>>(d_res_, d_mask_embd_, d_x_, B, H);
 
@@ -640,13 +693,18 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
 
         if (use_q8in && lw.attn_conv_proj.type == 12) {
             launch_mg_rmsnorm_i8(d_x_, lw.attn_norm, d_x_i8_, d_x_scale_, d_x_sum_, B, H, rms_eps_, stream);
-            if (!ggml_q::launch_ggml_q4k_linear_q8_in(lw.attn_conv_proj.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
-                                                     d_dyn_, B, DYN, H, stream)) {
+            const bool conv_ok = lw.attn_conv_proj.is_q4k_t16
+                ? ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.attn_conv_proj.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
+                                                           d_dyn_, B, DYN, H, stream, lw.attn_conv_proj.is_q4k_t16_kmaj)
+                : ggml_q::launch_ggml_q4k_linear_q8_in(lw.attn_conv_proj.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
+                                                       d_dyn_, B, DYN, H, stream);
+            if (!conv_ok) {
                 launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, B, H, rms_eps_, stream);
                 ggml_q::launch_ggml_linear(lw.attn_conv_proj.type, lw.attn_conv_proj.ptr, d_x_norm_, d_dyn_,
                                            B, DYN, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+            } else {
+                launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, B, H, rms_eps_, stream);
             }
-            launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, B, H, rms_eps_, stream);
         } else {
             launch_mg_rmsnorm(d_x_, lw.attn_norm, d_x_norm_, B, H, rms_eps_, stream);
             ggml_q::launch_ggml_linear(lw.attn_conv_proj.type, lw.attn_conv_proj.ptr, d_x_norm_, d_dyn_,
@@ -656,7 +714,11 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
 
         if (use_q8in && lw.wq.type == 12 && lw.wk.type == 12 && lw.wv.type == 12) {
             launch_mg_f32_to_i8(d_conv_, d_x_i8_, d_x_scale_, d_x_sum_, B, H, stream);
-            ggml_q::launch_ggml_q4k_linear_q8_in(lw.wq.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_q_, B, QD, H, stream);
+            if (lw.wq.is_q4k_t16) {
+                ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wq.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_q_, B, QD, H, stream, lw.wq.is_q4k_t16_kmaj);
+            } else {
+                ggml_q::launch_ggml_q4k_linear_q8_in(lw.wq.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_q_, B, QD, H, stream);
+            }
             ggml_q::launch_ggml_q4k_pair_q8_in(lw.wk.ptr, lw.wv.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
                                                d_k_, d_v_, B, KVD, H, stream);
         } else if (B >= 16 && lw.wq.type == 12 && lw.wk.type == 12 && lw.wv.type == 12 && (H & 63) == 0) {
@@ -695,7 +757,11 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
 
         if (use_q8in && lw.wo.type == 12 && (QD & 255) == 0) {
             launch_mg_f32_to_i8(d_attn_out_, d_x_i8_, d_x_scale_, d_x_sum_, B, QD, stream);
-            ggml_q::launch_ggml_q4k_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, B, H, QD, stream);
+            if (lw.wo.is_q4k_t16) {
+                ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, B, H, QD, stream, lw.wo.is_q4k_t16_kmaj);
+            } else {
+                ggml_q::launch_ggml_q4k_linear_q8_in(lw.wo.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_res_, B, H, QD, stream);
+            }
         } else {
             ggml_q::launch_ggml_linear(lw.wo.type, lw.wo.ptr, d_attn_out_, d_res_, B, H, QD,
                                        d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
@@ -704,13 +770,18 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
 
         if (use_q8in && lw.ffn_conv_proj.type == 12) {
             launch_mg_rmsnorm_i8(d_x_, lw.ffn_norm, d_x_i8_, d_x_scale_, d_x_sum_, B, H, rms_eps_, stream);
-            if (!ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_conv_proj.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
-                                                     d_dyn_, B, DYN, H, stream)) {
+            const bool fconv_ok = lw.ffn_conv_proj.is_q4k_t16
+                ? ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.ffn_conv_proj.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
+                                                           d_dyn_, B, DYN, H, stream, lw.ffn_conv_proj.is_q4k_t16_kmaj)
+                : ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_conv_proj.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
+                                                       d_dyn_, B, DYN, H, stream);
+            if (!fconv_ok) {
                 launch_mg_rmsnorm(d_x_, lw.ffn_norm, d_x_norm_, B, H, rms_eps_, stream);
                 ggml_q::launch_ggml_linear(lw.ffn_conv_proj.type, lw.ffn_conv_proj.ptr, d_x_norm_, d_dyn_,
                                            B, DYN, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
+            } else {
+                launch_mg_rmsnorm(d_x_, lw.ffn_norm, d_x_norm_, B, H, rms_eps_, stream);
             }
-            launch_mg_rmsnorm(d_x_, lw.ffn_norm, d_x_norm_, B, H, rms_eps_, stream);
         } else {
             launch_mg_rmsnorm(d_x_, lw.ffn_norm, d_x_norm_, B, H, rms_eps_, stream);
             ggml_q::launch_ggml_linear(lw.ffn_conv_proj.type, lw.ffn_conv_proj.ptr, d_x_norm_, d_dyn_,
@@ -720,10 +791,31 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
 
         if (use_q8in && lw.ffn_gate.type == 12 && lw.ffn_up.type == 12 && lw.ffn_down.type == 12 && (FF & 255) == 0) {
             launch_mg_f32_to_i8(d_conv_, d_x_i8_, d_x_scale_, d_x_sum_, B, H, stream);
-            ggml_q::launch_ggml_q4k_gate_up_silu_q8_in(lw.ffn_gate.ptr, lw.ffn_up.ptr,
-                                                      d_x_i8_, d_x_scale_, d_x_sum_,
-                                                      d_y_i8_, d_y_scale_, d_y_sum_, B, FF, H, stream);
-            ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_, d_res_, B, H, FF, stream);
+            if (lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16) {
+                bool gus_ok = false;
+                if (B <= 16 && lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj) {
+                    gus_ok = ggml_q::launch_ggml_q4k_t16_gate_up_silu_q8_in(
+                        lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_,
+                        d_y_i8_, d_y_scale_, d_y_sum_, B, FF, H, stream, lw.ffn_gate.is_q4k_t16_kmaj);
+                }
+                if (!gus_ok) {
+                    ggml_q::launch_ggml_q4k_t16_linear_q8_in(
+                        lw.ffn_gate.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_gate_, B, FF, H, stream, lw.ffn_gate.is_q4k_t16_kmaj);
+                    ggml_q::launch_ggml_q4k_t16_linear_q8_in(
+                        lw.ffn_up.ptr, d_x_i8_, d_x_scale_, d_x_sum_, d_ffn_up_, B, FF, H, stream, lw.ffn_up.is_q4k_t16_kmaj);
+                    launch_mg_silu_mul_i8(d_ffn_gate_, d_ffn_up_, d_y_i8_, d_y_scale_, d_y_sum_, B, FF, stream);
+                }
+            } else {
+                ggml_q::launch_ggml_q4k_gate_up_silu_q8_in(lw.ffn_gate.ptr, lw.ffn_up.ptr,
+                                                          d_x_i8_, d_x_scale_, d_x_sum_,
+                                                          d_y_i8_, d_y_scale_, d_y_sum_, B, FF, H, stream);
+            }
+            if (lw.ffn_down.is_q4k_t16) {
+                ggml_q::launch_ggml_q4k_t16_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_,
+                                                         d_res_, B, H, FF, stream, lw.ffn_down.is_q4k_t16_kmaj);
+            } else {
+                ggml_q::launch_ggml_q4k_linear_q8_in(lw.ffn_down.ptr, d_y_i8_, d_y_scale_, d_y_sum_, d_res_, B, H, FF, stream);
+            }
         } else if (B >= 9 && B <= 16 && lw.ffn_gate.type == 12 && lw.ffn_up.type == 12 && (H & 63) == 0) {
             ggml_q::launch_f32_to_bf16(d_conv_, d_x_bf16_, size_t(B) * size_t(H), stream);
             if (ggml_q::launch_ggml_q4k_gate_up_silu_wmma_bf16(
@@ -753,10 +845,16 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
 
     const int V = target_->config().vocab_size;
     const float ls = target_->config().logit_scale;
-    if (use_q8in && (B - 1) >= 4 && target_->output_type() == 12 && (ls == 1.0f || ls <= 0.0f)) {
-        launch_mg_rmsnorm_i8(d_x_ + size_t(H), w_out_norm_, d_x_i8_, d_x_scale_, d_x_sum_, B - 1, H, rms_eps_, stream);
-        ggml_q::launch_ggml_q4k_linear_q8_in(target_->output_ptr(), d_x_i8_, d_x_scale_, d_x_sum_,
-                                             d_logits_, B - 1, V, H, stream);
+    const float ls_mult = (ls > 0.0f) ? ls : 1.0f;
+    if (use_q8in && (B - 1) >= 4 && target_->output_type() == 12) {
+        launch_mg_rmsnorm_i8(d_x_ + size_t(H), w_out_norm_, d_x_i8_, d_x_scale_, d_x_sum_, B - 1, H, rms_eps_, stream, ls_mult);
+        if (target_->output_is_q4k_t16()) {
+            ggml_q::launch_ggml_q4k_t16_linear_q8_in(target_->output_ptr(), d_x_i8_, d_x_scale_, d_x_sum_,
+                                                     d_logits_, B - 1, V, H, stream, target_->output_is_q4k_t16_kmaj());
+        } else {
+            ggml_q::launch_ggml_q4k_linear_q8_in(target_->output_ptr(), d_x_i8_, d_x_scale_, d_x_sum_,
+                                                 d_logits_, B - 1, V, H, stream);
+        }
     } else {
         launch_mg_rmsnorm(d_x_ + size_t(H), w_out_norm_, d_x_norm_, B - 1, H, rms_eps_, stream);
         if (ls != 1.0f && ls > 0.0f) {
@@ -764,6 +862,10 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
         }
         if (target_->is_exl3()) {
             target_->output_exl3_logits_f16_to(d_x_norm_, reinterpret_cast<__half*>(d_logits_), B - 1, stream);
+        } else if (target_->output_is_q4k_t16()) {
+            ggml_q::launch_f32_to_bf16(d_x_norm_, d_x_bf16_, size_t(B - 1) * size_t(H), stream);
+            ggml_q::launch_ggml_q4k_t16_linear_bf16_in(target_->output_ptr(), d_x_bf16_, d_logits_,
+                                                       B - 1, V, H, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream, target_->output_is_q4k_t16_kmaj());
         } else {
             ggml_q::launch_ggml_linear(target_->output_type(), target_->output_ptr(), d_x_norm_, d_logits_,
                                        B - 1, V, H, d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_, cublas, stream);
@@ -771,8 +873,10 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
     }
     if (target_->is_exl3()) {
         launch_mg_argmax_rows_f16(reinterpret_cast<const __half*>(d_logits_), B - 1, V, d_argmax_, stream, target_->logits_stride());
+        launch_mg_top2_rows_f16(reinterpret_cast<const __half*>(d_logits_), std::min(2, B - 1), V, d_top2_, stream, target_->logits_stride());
     } else {
         launch_mg_argmax_rows_f32(d_logits_, B - 1, V, d_argmax_, stream, target_->logits_stride());
+        launch_mg_top2_rows_f32(d_logits_, std::min(2, B - 1), V, d_top2_, stream, target_->logits_stride());
     }
 
     if (use_graph) {
@@ -783,13 +887,20 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
     }
 
     int32_t h_arg[32] = {};
+    int32_t h_top2[4] = {-1, -1, -1, -1};
     HF_CUDA_CHECK(cudaMemcpyAsync(h_arg, d_argmax_, size_t(B - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    if (out_top2_01 != nullptr) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_top2, d_top2_, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    }
     HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     for (int i = 0; i < B - 1; ++i) {
         out_block[i + 1] = h_arg[i];
     }
     if (mtp1_override >= 0 && B >= 2) {
         out_block[1] = mtp1_override;
+    }
+    if (out_top2_01 != nullptr) {
+        for (int i = 0; i < 4; ++i) out_top2_01[i] = h_top2[i];
     }
 }
 

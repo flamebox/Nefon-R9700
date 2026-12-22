@@ -1,5 +1,6 @@
 #include "muse_glimmer_http_server.hpp"
 #include "http_common.hpp"
+#include "server_helpers.hpp"
 #include "ngram_draft_matcher.hpp"
 #include "web_tools.hpp"
 #include "web_ui.hpp"
@@ -74,6 +75,9 @@ int resolve_think_budget(const nlohmann::json& body, const ServerConfig& cfg, co
         if (effort == "low") tb = std::max(64, std::min(256, max_tokens / 2));
         else if (effort == "medium") tb = std::max(128, std::min(1024, max_tokens / 2));
         else if (effort == "high") tb = std::min(4096, max_tokens);
+    }
+    if (tb < 0 && cfg.think_budget_ratio > 0.0f && max_tokens > 0) {
+        tb = std::max(64, static_cast<int>(static_cast<float>(max_tokens) * cfg.think_budget_ratio));
     }
     return tb;
 }
@@ -559,12 +563,22 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
     const MuseGlimmerGenParams& params,
     uint64_t& rng_state,
     const std::function<bool(int64_t)>& on_token,
-    bool allow_batch)
+    bool allow_batch,
+    const std::function<bool()>& should_abort)
 {
     if (allow_batch && engine_.max_batch_slots() > 1) {
         return run_batched_generation(rid, prompt_ids, params, rng_state, on_token);
     }
+    struct QueueGuard {
+        std::atomic<uint64_t>& q;
+        bool armed = true;
+        explicit QueueGuard(std::atomic<uint64_t>& q_) : q(q_) { q.fetch_add(1, std::memory_order_relaxed); }
+        void disarm() { if (armed) { q.fetch_sub(1, std::memory_order_relaxed); armed = false; } }
+        ~QueueGuard() { disarm(); }
+    } q_guard(queue_depth_);
     std::lock_guard<std::mutex> lk(gen_mtx_);
+    q_guard.disarm();
+    last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
     cudaSetDevice(engine_.device_id());
 
     MuseGlimmerGenResult res;
@@ -585,9 +599,11 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         --lcp;
     }
     // If PHOTON is enabled and prompt is large, avoid tiny prefix hits (< 512) so PHOTON compresses cleanly from 0.
+    bool photon_cleared = false;
     if (engine_.photon_enabled() &&
         static_cast<int>(prompt_ids.size()) >= engine_.photon_min_tokens() &&
         lcp < 512) {
+        if (lcp > 0) photon_cleared = true;
         lcp = 0;
     }
     if (engine_.last_prefill_compressed_from() >= 0 &&
@@ -595,16 +611,34 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         static_cast<int>(prompt_ids.size()) < 4096) {
         lcp = static_cast<size_t>(engine_.last_prefill_compressed_from());
     }
+    bool swa_clamped = false;
     if (engine_.swa_ckpt_raw_pos() > 0 &&
         static_cast<int>(lcp) > engine_.swa_ckpt_raw_pos() &&
         (static_cast<int>(hist.size()) - static_cast<int>(lcp)) > 32) {
         lcp = static_cast<size_t>(engine_.swa_ckpt_raw_pos());
+        swa_clamped = true;
     }
-    if (lcp > 0 && engine_.try_reuse_prefix(static_cast<int>(lcp))) {
-        res.prefix_hit = lcp;
-    } else {
+    if (engine_.use_kvarn_global() && (lcp & 127u) != 0 &&
+        (engine_.cur_pos() >> 7) != (static_cast<int>(lcp) >> 7)) {
+        lcp &= ~size_t(127u);
+    }
+    bool reuse_failed = false;
+    const bool no_cache = no_cache_req_.load(std::memory_order_relaxed);
+    if (no_cache) {
         engine_.reset();
         res.prefix_hit = 0;
+        res.prefix_miss_reason = "no_cache_opt_out";
+    } else if (lcp > 0 && engine_.try_reuse_prefix(static_cast<int>(lcp))) {
+        res.prefix_hit = lcp;
+    } else {
+        if (lcp > 0) reuse_failed = true;
+        engine_.reset();
+        res.prefix_hit = 0;
+    }
+    if (!no_cache) {
+        res.prefix_miss_reason = hf::classify_prefix_miss_reason(
+            hist.size(), raw_lcp, res.prefix_hit, swa_clamped, photon_cleared, reuse_failed,
+            session_switched_.load(std::memory_order_relaxed));
     }
     if (const char* pd = std::getenv("NEFON_PREFIX_DIFF_LOG"); pd && pd[0] != '\0' && std::atoi(pd) != 0) {
         std::string ctx_h, ctx_p;
@@ -622,6 +656,11 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             static_cast<unsigned long long>(rid), hist.size(), prompt_ids.size(),
             raw_lcp, res.prefix_hit, engine_.cur_pos(),
             ctx_h.c_str(), ctx_p.c_str());
+        {
+            std::lock_guard<std::mutex> lk(stats_mtx_);
+            last_prefix_diff_snippet_ = "pos=" + std::to_string(raw_lcp) +
+                " hist=[" + ctx_h.substr(0, 64) + "] prompt=[" + ctx_p.substr(0, 64) + "]";
+        }
     }
 
     const int vocab_size = engine_.config().vocab_size;
@@ -641,6 +680,17 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
 
     const auto t0 = std::chrono::steady_clock::now();
     const int rem_len = static_cast<int>(prompt_ids.size() - res.prefix_hit);
+    auto check_prefill_abort = [&]() -> bool {
+        if (should_abort && should_abort()) {
+            res.aborted = true;
+            res.finish_reason = "abort";
+            active_busy_.store(false);
+            active_phase_.store(0);
+            last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    };
     int32_t next_tok = 0;
     if (use_df2) {
         if (res.prefix_hit == 0 || !dflash_->restore_checkpoint(engine_.cur_pos())) {
@@ -649,8 +699,10 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         const int tap_window = std::min(rem_len, (rem_len >= 4096) ? 1024 : 512);
         const int head_no_tap = rem_len - tap_window;
         if (head_no_tap > 0) {
+            if (check_prefill_abort()) return res;
             engine_.prefill(prompt_ids.data() + res.prefix_hit, head_no_tap, nullptr);
         }
+        if (check_prefill_abort()) return res;
         next_tok = engine_.prefill_with_taps(
             prompt_ids.data() + res.prefix_hit + head_no_tap,
             tap_window,
@@ -661,6 +713,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             greedy ? nullptr : logits.data());
         dflash_->save_checkpoint(engine_.cur_pos());
     } else {
+        if (check_prefill_abort()) return res;
         next_tok = engine_.prefill(
             prompt_ids.data() + res.prefix_hit,
             rem_len,
@@ -772,6 +825,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         std::vector<float> logits_all((!greedy && !use_topk64) ? size_t(B) * size_t(vocab_size) : 0);
         const bool df2_dbg = (std::getenv("NEFON_DF2_DEBUG") != nullptr);
         const bool use_ngram = (std::getenv("NEFON_NO_DF2_NGRAM") == nullptr);
+        const bool use_df2_tree = (std::getenv("NEFON_NO_DF2_TREE") == nullptr);
         NgramDraftMatcher ngram;
         if (use_ngram) {
             ngram.seed_prompt(prompt_ids.data(), prompt_ids.size());
@@ -793,6 +847,8 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             const auto td0 = std::chrono::steady_clock::now();
             const bool ngram_hit = use_ngram &&
                 ngram.try_match_fastpath(next_tok, B, draft_block.data(), /*min_avail=*/8);
+            const bool can_tree = (B == 16) && !ngram_hit && use_df2_tree && (base_pos >= 64) &&
+                                  (!engine_.use_kvarn_global() || ((base_pos & 127) + B < 128));
             if (!ngram_hit) {
                 int64_t mtp1_tok = -1;
                 if (mtp1_ && mtp1_->is_initialized() && mtp_hidden_row >= 0) {
@@ -800,12 +856,26 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                         size_t(mtp_hidden_row) * size_t(engine_.config().hidden_size);
                     mtp1_tok = mtp1_->predict_next(next_tok, h_ptr);
                 }
-                dflash_->draft_block(next_tok, base_pos, draft_block.data(), mtp1_tok);
+                int64_t top2_01[4] = {-1, -1, -1, -1};
+                dflash_->draft_block(next_tok, base_pos, draft_block.data(), mtp1_tok,
+                                     can_tree ? top2_01 : nullptr);
                 if (use_ngram) {
                     (void)ngram.try_splice_tail(next_tok, B, draft_block.data(), /*min_avail=*/4);
                 }
+                if (can_tree) {
+                    // Fixed 3-branch 16-slot tree:
+                    //   Branch A (slots 1..10):  linear top-1 chain
+                    //   Branch B (slots 11..13): 0 -> top2(row0) -> top1(row1) -> top1(row2)
+                    //   Branch C (slots 14..15): 0 -> 1 -> top2(row1) -> top1(row2)
+                    draft_block[11] = (top2_01[1] >= 0) ? top2_01[1] : draft_block[1];
+                    draft_block[12] = (top2_01[2] >= 0) ? top2_01[2] : draft_block[2];
+                    draft_block[13] = draft_block[3];
+                    draft_block[14] = (top2_01[3] >= 0) ? top2_01[3] : draft_block[2];
+                    draft_block[15] = draft_block[3];
+                }
             }
             const auto td1 = std::chrono::steady_clock::now();
+            engine_.set_tree_mode(can_tree);
             if (use_topk64) {
                 engine_.verify_block_topk64(draft_block.data(), B, argmax_all.data(),
                                             topk_ids.data(), topk_vals.data(), dflash_->taps_buffer());
@@ -813,6 +883,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 engine_.verify_block(draft_block.data(), B, argmax_all.data(),
                                      greedy ? nullptr : logits_all.data(), dflash_->taps_buffer());
             }
+            engine_.set_tree_mode(false);
             const auto td2 = std::chrono::steady_clock::now();
             if (df2_dbg) {
                 dbg_draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
@@ -827,59 +898,131 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 std::fprintf(stderr, "\n");
             }
 
-            int k_acc = 1; // draft_block[0] == next_tok is always accepted
-            if (use_ngram) ngram.push_token(draft_block[0]);
-            int status = emit_tok(draft_block[0]);
-            if (status != 0) {
-                engine_.rewind_to(base_pos + k_acc);
-                break;
-            }
+            auto sample_row = [&](int slot) -> int32_t {
+                if (greedy) return argmax_all[size_t(slot)];
+                if (use_topk64) {
+                    return sample_topk_candidates(topk_ids.data() + size_t(slot) * 64ULL,
+                                                  topk_vals.data() + size_t(slot) * 64ULL,
+                                                  64, params.temperature, params.top_p, params.top_k, rng_state);
+                }
+                return sample_logits(logits_all.data() + size_t(slot) * size_t(vocab_size),
+                                     vocab_size, params.temperature, params.top_p, params.top_k, rng_state);
+            };
 
+            int k_acc = 1;
+            int accepted_slots[16] = {0};
+            int64_t accepted_toks[16] = {draft_block[0]};
             int64_t bonus_tok = 0;
             bool stopped = false;
-            for (int j = 0; j < B - 1; ++j) {
-                int32_t t_tok = argmax_all[size_t(j)];
-                if (!greedy) {
-                    if (use_topk64) {
-                        t_tok = sample_topk_candidates(topk_ids.data() + size_t(j) * 64ULL,
-                                                       topk_vals.data() + size_t(j) * 64ULL,
-                                                       64, params.temperature, params.top_p, params.top_k, rng_state);
-                    } else {
-                        t_tok = sample_logits(logits_all.data() + size_t(j) * size_t(vocab_size),
-                                              vocab_size, params.temperature, params.top_p, params.top_k, rng_state);
-                    }
-                }
-                if (t_tok == draft_block[size_t(j + 1)]) {
+
+            if (can_tree) {
+                const int32_t t0 = sample_row(0);
+                if (t0 == draft_block[1]) {
+                    accepted_slots[k_acc] = 1;
+                    accepted_toks[k_acc] = t0;
                     ++k_acc;
-                    ++res.spec_accepted;
-                    if (use_ngram) ngram.push_token(t_tok);
-                    status = emit_tok(t_tok);
-                    if (status != 0) {
+                    const int32_t t1 = sample_row(1);
+                    if (t1 == draft_block[2]) {
+                        accepted_slots[k_acc] = 2;
+                        accepted_toks[k_acc] = t1;
+                        ++k_acc;
+                        for (int j = 2; j <= 9; ++j) {
+                            const int32_t tj = sample_row(j);
+                            if (tj == draft_block[size_t(j + 1)]) {
+                                accepted_slots[k_acc] = j + 1;
+                                accepted_toks[k_acc] = tj;
+                                ++k_acc;
+                                if (j == 9) bonus_tok = sample_row(10);
+                            } else {
+                                bonus_tok = tj;
+                                break;
+                            }
+                        }
+                    } else if (t1 == draft_block[14]) {
+                        accepted_slots[k_acc] = 14;
+                        accepted_toks[k_acc] = t1;
+                        ++k_acc;
+                        const int32_t t14 = sample_row(14);
+                        if (t14 == draft_block[15]) {
+                            accepted_slots[k_acc] = 15;
+                            accepted_toks[k_acc] = t14;
+                            ++k_acc;
+                            bonus_tok = sample_row(15);
+                        } else {
+                            bonus_tok = t14;
+                        }
+                    } else {
+                        bonus_tok = t1;
+                    }
+                } else if (t0 == draft_block[11]) {
+                    accepted_slots[k_acc] = 11;
+                    accepted_toks[k_acc] = t0;
+                    ++k_acc;
+                    const int32_t t11 = sample_row(11);
+                    if (t11 == draft_block[12]) {
+                        accepted_slots[k_acc] = 12;
+                        accepted_toks[k_acc] = t11;
+                        ++k_acc;
+                        const int32_t t12 = sample_row(12);
+                        if (t12 == draft_block[13]) {
+                            accepted_slots[k_acc] = 13;
+                            accepted_toks[k_acc] = t12;
+                            ++k_acc;
+                            bonus_tok = sample_row(13);
+                        } else {
+                            bonus_tok = t12;
+                        }
+                    } else {
+                        bonus_tok = t11;
+                    }
+                } else {
+                    bonus_tok = t0;
+                }
+
+                int emitted = 0;
+                for (int i = 0; i < k_acc; ++i) {
+                    if (i > 0) ++res.spec_accepted;
+                    if (use_ngram) ngram.push_token(accepted_toks[i]);
+                    ++emitted;
+                    if (emit_tok(accepted_toks[i]) != 0) {
                         stopped = true;
                         break;
                     }
-                } else {
-                    bonus_tok = t_tok;
+                }
+                k_acc = emitted;
+                engine_.commit_tree_slots(base_pos, accepted_slots, k_acc, accepted_toks,
+                                          dflash_->taps_buffer(), B);
+                mtp_hidden_row = accepted_slots[k_acc - 1];
+            } else {
+                if (use_ngram) ngram.push_token(draft_block[0]);
+                int status = emit_tok(draft_block[0]);
+                if (status != 0) {
+                    engine_.rewind_to(base_pos + k_acc);
                     break;
                 }
-                if (j == B - 2) {
-                    int32_t last_t = argmax_all[size_t(B - 1)];
-                    if (!greedy) {
-                        if (use_topk64) {
-                            last_t = sample_topk_candidates(topk_ids.data() + size_t(B - 1) * 64ULL,
-                                                            topk_vals.data() + size_t(B - 1) * 64ULL,
-                                                            64, params.temperature, params.top_p, params.top_k, rng_state);
-                        } else {
-                            last_t = sample_logits(logits_all.data() + size_t(B - 1) * size_t(vocab_size),
-                                                   vocab_size, params.temperature, params.top_p, params.top_k, rng_state);
+                for (int j = 0; j < B - 1; ++j) {
+                    const int32_t t_tok = sample_row(j);
+                    if (t_tok == draft_block[size_t(j + 1)]) {
+                        ++k_acc;
+                        ++res.spec_accepted;
+                        if (use_ngram) ngram.push_token(t_tok);
+                        status = emit_tok(t_tok);
+                        if (status != 0) {
+                            stopped = true;
+                            break;
                         }
+                    } else {
+                        bonus_tok = t_tok;
+                        break;
                     }
-                    bonus_tok = last_t;
+                    if (j == B - 2) {
+                        bonus_tok = sample_row(B - 1);
+                    }
                 }
+                mtp_hidden_row = k_acc - 1;
             }
 
             engine_.rewind_to(base_pos + k_acc);
-            mtp_hidden_row = k_acc - 1;
             if (ngram_hit) ngram.note_fastpath_result(k_acc);
             if (stopped) break;
             const auto td3 = std::chrono::steady_clock::now();
@@ -956,6 +1099,7 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
 
     active_busy_.store(false);
     active_phase_.store(0);
+    last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
     total_prompt_tokens_ += prompt_ids.size();
     total_prefix_hit_tokens_ += res.prefix_hit;
     total_gen_tokens_ += res.gen_ids.size();
@@ -973,10 +1117,26 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         rec.api = "oai";
         rec.in_tokens = prompt_ids.size();
         rec.prefix_hit = res.prefix_hit;
+        rec.prefix_miss_reason = res.prefix_miss_reason;
         rec.out_tokens = res.gen_ids.size();
         rec.prefill_ms = res.prefill_ms;
         rec.decode_tps = (res.decode_ms > 0.0) ? (double(res.gen_ids.size()) * 1000.0 / res.decode_ms) : 0.0;
         rec.finish_reason = res.finish_reason;
+        last_prefix_miss_reason_ = res.prefix_miss_reason;
+        const nlohmann::json ev = {
+            {"rid", rid},
+            {"in_tokens", rec.in_tokens},
+            {"prefix_hit", rec.prefix_hit},
+            {"miss_reason", rec.prefix_miss_reason},
+            {"out_tokens", rec.out_tokens},
+            {"prefill_ms", rec.prefill_ms},
+            {"decode_tps", rec.decode_tps},
+            {"finish_reason", rec.finish_reason}
+        };
+        log_ring_.push("request", ev);
+        if (http_common::is_json_log_format()) {
+            http_common::log_json_event("request", ev);
+        }
         recent_records_.push_front(std::move(rec));
         if (recent_records_.size() > 64) recent_records_.pop_back();
 
@@ -1034,7 +1194,7 @@ void MuseGlimmerHttpServer::run() {
     };
     svr_->Get("/", serve_web_ui);
     svr_->Get("/ui", serve_web_ui);
-    web_tools::register_web_tool_routes(*svr_, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
+    web_tools::register_web_tool_routes(*svr_, cfg_.web_fetch_enabled, cfg_.web_search_enabled, cfg_.ext_tools_path);
 
     svr_->Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
         (void)cudaSetDevice(engine_.device_id());
@@ -1060,6 +1220,7 @@ void MuseGlimmerHttpServer::run() {
                     {"api", r.api},
                     {"in_tokens", r.in_tokens},
                     {"prefix_hit", r.prefix_hit},
+                    {"prefix_miss_reason", r.prefix_miss_reason},
                     {"out_tokens", r.out_tokens},
                     {"prefill_ms", r.prefill_ms},
                     {"decode_tps", r.decode_tps},
@@ -1105,6 +1266,8 @@ void MuseGlimmerHttpServer::run() {
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
             {"web_search_enabled", cfg_.web_search_enabled},
             {"busy", active_busy_.load()},
+            {"queue_depth", queue_depth_.load(std::memory_order_relaxed)},
+            {"last_session_id", [&]() { std::lock_guard<std::mutex> lk(stats_mtx_); return last_session_id_; }()},
             {"uptime_s", uptime_s},
             {"active", {
                 {"phase", ph_str},
@@ -1121,12 +1284,15 @@ void MuseGlimmerHttpServer::run() {
                 {"errors", error_count_.load()},
                 {"prompt_tokens", total_prompt_tokens_.load()},
                 {"prefix_hit_tokens", total_prefix_hit_tokens_.load()},
+                {"last_prefix_miss_reason", [&]() { std::lock_guard<std::mutex> lk(stats_mtx_); return last_prefix_miss_reason_; }()},
+                {"last_prefix_diff", [&]() { std::lock_guard<std::mutex> lk(stats_mtx_); return last_prefix_diff_snippet_; }()},
                 {"output_tokens", total_gen_tokens_.load()},
                 {"decode_tokens", total_gen_tokens_.load()},
                 {"prefill_s", double(total_prefill_us_.load()) / 1e6},
                 {"decode_s", double(total_decode_us_.load()) / 1e6},
                 {"spec_steps", total_spec_steps_.load()},
-                {"spec_accepted", total_spec_accepted_.load()}
+                {"spec_accepted", total_spec_accepted_.load()},
+                {"tool_calls", total_tool_calls_.load()}
             }},
             {"vram", {
                 {"used_mib", used_mib},
@@ -1140,6 +1306,29 @@ void MuseGlimmerHttpServer::run() {
             {"recent", recent_arr},
             {"history_buckets", buckets_arr}
         };
+        res.set_content(j.dump(), "application/json");
+    });
+
+    svr_->Get("/api/queue", [&](const httplib::Request&, httplib::Response& res) {
+        const int ph = active_phase_.load();
+        const char* ph_str = (ph == 1) ? "prefill" : ((ph == 2) ? "decode" : "idle");
+        std::string sess;
+        {
+            std::lock_guard<std::mutex> lk(stats_mtx_);
+            sess = last_session_id_;
+        }
+        nlohmann::json j = {
+            {"busy", active_busy_.load()},
+            {"queue_depth", queue_depth_.load(std::memory_order_relaxed)},
+            {"active_req_id", active_req_id_.load()},
+            {"active_phase", ph_str},
+            {"last_session_id", sess}
+        };
+        res.set_content(j.dump(), "application/json");
+    });
+
+    svr_->Get("/api/logs", [&](const httplib::Request&, httplib::Response& res) {
+        nlohmann::json j = {{"events", log_ring_.snapshot()}};
         res.set_content(j.dump(), "application/json");
     });
 
@@ -1161,11 +1350,32 @@ void MuseGlimmerHttpServer::run() {
                 {"id", cfg_.model_id},
                 {"object", "model"},
                 {"created", 1735689600},
-                {"owned_by", "meta-models"}
+                {"owned_by", "meta-models"},
+                {"max_model_len", engine_.max_seq_len()}
             }})}
         };
         res.set_content(j.dump(), "application/json");
     });
+
+    svr_->Get(R"(/v1/models/(.+))", [&](const httplib::Request& req, httplib::Response& res) {
+        const std::string req_id = req.matches[1];
+        if (req_id != cfg_.model_id) {
+            res.status = 404;
+            res.set_content(nlohmann::json({{"error", {{"message", "Model not found: " + req_id}, {"type", "invalid_request_error"}}}}).dump(), "application/json");
+            return;
+        }
+        nlohmann::json j = {
+            {"id", cfg_.model_id},
+            {"object", "model"},
+            {"created", 1735689600},
+            {"owned_by", "meta-models"},
+            {"max_model_len", engine_.max_seq_len()},
+            {"capabilities", {{"vision", true}, {"tools", true}, {"reasoning", true}}}
+        };
+        res.set_content(j.dump(), "application/json");
+    });
+
+    http_common::register_tokenize_endpoints(*svr_, tok_);
 
     svr_->Get("/metrics", [&](const httplib::Request&, httplib::Response& res) {
         std::string body;
@@ -1175,6 +1385,10 @@ void MuseGlimmerHttpServer::run() {
         body += "nefon_prompt_tokens_total " + std::to_string(total_prompt_tokens_.load()) + "\n";
         body += "# TYPE nefon_prefix_hit_tokens_total counter\n";
         body += "nefon_prefix_hit_tokens_total " + std::to_string(total_prefix_hit_tokens_.load()) + "\n";
+        body += "# TYPE nefon_tool_calls_total counter\n";
+        body += "nefon_tool_calls_total " + std::to_string(total_tool_calls_.load()) + "\n";
+        body += "# TYPE nefon_queue_depth gauge\n";
+        body += "nefon_queue_depth " + std::to_string(queue_depth_.load(std::memory_order_relaxed)) + "\n";
         body += "# TYPE nefon_gen_tokens_total counter\n";
         body += "nefon_gen_tokens_total " + std::to_string(total_gen_tokens_.load()) + "\n";
         res.set_content(body, "text/plain; version=0.0.4");
@@ -1182,6 +1396,17 @@ void MuseGlimmerHttpServer::run() {
 
     svr_->Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
         try {
+        if (cfg_.max_queue > 0 &&
+            queue_depth_.load(std::memory_order_relaxed) >= static_cast<uint64_t>(cfg_.max_queue)) {
+            res.status = 429;
+            res.set_header("Retry-After", "2");
+            res.set_content(nlohmann::json({{"error", {
+                {"type", "rate_limit_error"},
+                {"code", "server_busy"},
+                {"message", "Server queue is full (max_queue=" + std::to_string(cfg_.max_queue) + "); retry shortly."}
+            }}}).dump(), "application/json");
+            return;
+        }
         nlohmann::json body;
         try {
             body = nlohmann::json::parse(req.body);
@@ -1191,6 +1416,17 @@ void MuseGlimmerHttpServer::run() {
             return;
         }
 
+        const std::string nc_hdr = req.get_header_value("X-Nefon-No-Cache");
+        const bool no_cache = (nc_hdr == "1" || nc_hdr == "true");
+        no_cache_req_.store(no_cache, std::memory_order_relaxed);
+        const std::string sid = req.get_header_value("X-Nefon-Session-Id");
+        if (!no_cache && !sid.empty()) {
+            std::lock_guard<std::mutex> lk(stats_mtx_);
+            session_switched_.store(!last_session_id_.empty() && last_session_id_ != sid, std::memory_order_relaxed);
+            last_session_id_ = sid;
+        } else {
+            session_switched_.store(false, std::memory_order_relaxed);
+        }
         const uint64_t rid = ++req_count_;
         const std::string model = body.value("model", cfg_.model_id);
         const bool stream = body.value("stream", false);
@@ -1220,13 +1456,29 @@ void MuseGlimmerHttpServer::run() {
         if (tok_.bos_token_id() >= 0 && (prompt_ids.empty() || prompt_ids[0] != tok_.bos_token_id())) {
             prompt_ids.insert(prompt_ids.begin(), tok_.bos_token_id());
         }
+        if (static_cast<int>(prompt_ids.size()) >= engine_.max_seq_len()) {
+            res.status = 400;
+            res.set_content(nlohmann::json({{"error", {
+                {"type", "invalid_request_error"},
+                {"code", "context_length_exceeded"},
+                {"message", "Prompt exceeds max_context (" + std::to_string(prompt_ids.size()) + " >= " + std::to_string(engine_.max_seq_len()) + ")"},
+                {"prompt_tokens", prompt_ids.size()},
+                {"max_context", engine_.max_seq_len()}
+            }}}).dump(), "application/json");
+            return;
+        }
         uint64_t rng = 0x517CC1B727220A95ULL ^ (rid * 0x9E3779B97F4A7C15ULL);
         if (body.contains("seed") && body["seed"].is_number_integer()) {
             rng = body["seed"].get<uint64_t>() | 1ULL;
         }
 
         if (!stream) {
-            const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr);
+            if (req.is_connection_closed && req.is_connection_closed()) {
+                res.status = 499;
+                return;
+            }
+            const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr, true,
+                                          [&req]() { return req.is_connection_closed && req.is_connection_closed(); });
             std::string raw = tok_.decode(gr.gen_ids, false);
             if (!gr.matched_stop_sequence.empty() && raw.size() >= gr.matched_stop_sequence.size()) {
                 raw.resize(raw.size() - gr.matched_stop_sequence.size());
@@ -1239,6 +1491,7 @@ void MuseGlimmerHttpServer::run() {
             nlohmann::json msg = {{"role", "assistant"}};
             if (!parsed.reasoning_content.empty()) msg["reasoning_content"] = parsed.reasoning_content;
             if (!parsed.tool_calls.empty()) {
+                total_tool_calls_.fetch_add(parsed.tool_calls.size());
                 msg["content"] = parsed.content.empty() ? nlohmann::json(nullptr) : nlohmann::json(parsed.content);
                 msg["tool_calls"] = parsed.tool_calls;
             } else {
@@ -1297,6 +1550,8 @@ void MuseGlimmerHttpServer::run() {
                     {"decode_tok_per_s", decode_tps}
                 }}
             };
+            http_common::set_nefon_telemetry_headers(
+                res, gr.prefix_hit, gr.prefix_miss_reason, gr.spec_accepted, gr.spec_steps);
             res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
             return;
         }
@@ -1367,6 +1622,7 @@ void MuseGlimmerHttpServer::run() {
 
                 const auto final_parsed = parse_muse_glimmer_response(raw_acc);
                 if (!final_parsed.tool_calls.empty()) {
+                    total_tool_calls_.fetch_add(final_parsed.tool_calls.size());
                     nlohmann::json tc_delta = nlohmann::json::array();
                     for (size_t i = 0; i < final_parsed.tool_calls.size(); ++i) {
                         auto tc = final_parsed.tool_calls[i];
@@ -1402,7 +1658,8 @@ void MuseGlimmerHttpServer::run() {
                     {"usage", {
                         {"prompt_tokens", prompt_ids.size()},
                         {"completion_tokens", gr.gen_ids.size()},
-                        {"total_tokens", prompt_ids.size() + gr.gen_ids.size()}
+                        {"total_tokens", prompt_ids.size() + gr.gen_ids.size()},
+                        {"prompt_tokens_details", {{"cached_tokens", gr.prefix_hit}}}
                     }}
                 };
                 const auto s = format_sse_data(last) + "data: [DONE]\n\n";
@@ -1418,6 +1675,16 @@ void MuseGlimmerHttpServer::run() {
     });
 
     svr_->Post("/v1/messages", [&](const httplib::Request& req, httplib::Response& res) {
+        if (cfg_.max_queue > 0 &&
+            queue_depth_.load(std::memory_order_relaxed) >= static_cast<uint64_t>(cfg_.max_queue)) {
+            res.status = 429;
+            res.set_header("Retry-After", "2");
+            res.set_content(nlohmann::json({{"type", "error"}, {"error", {
+                {"type", "rate_limit_error"},
+                {"message", "Server queue is full (max_queue=" + std::to_string(cfg_.max_queue) + "); retry shortly."}
+            }}}).dump(), "application/json");
+            return;
+        }
         nlohmann::json body;
         try {
             body = nlohmann::json::parse(req.body);
@@ -1428,6 +1695,17 @@ void MuseGlimmerHttpServer::run() {
             return;
         }
 
+        const std::string nc_hdr = req.get_header_value("X-Nefon-No-Cache");
+        const bool no_cache = (nc_hdr == "1" || nc_hdr == "true");
+        no_cache_req_.store(no_cache, std::memory_order_relaxed);
+        const std::string sid = req.get_header_value("X-Nefon-Session-Id");
+        if (!no_cache && !sid.empty()) {
+            std::lock_guard<std::mutex> lk(stats_mtx_);
+            session_switched_.store(!last_session_id_.empty() && last_session_id_ != sid, std::memory_order_relaxed);
+            last_session_id_ = sid;
+        } else {
+            session_switched_.store(false, std::memory_order_relaxed);
+        }
         const uint64_t rid = ++req_count_;
         const std::string model = body.value("model", cfg_.model_id);
         const bool stream = body.value("stream", false);
@@ -1449,9 +1727,41 @@ void MuseGlimmerHttpServer::run() {
         if (tok_.bos_token_id() >= 0 && (prompt_ids.empty() || prompt_ids[0] != tok_.bos_token_id())) {
             prompt_ids.insert(prompt_ids.begin(), tok_.bos_token_id());
         }
+        if (static_cast<int>(prompt_ids.size()) >= engine_.max_seq_len()) {
+            res.status = 400;
+            res.set_content(nlohmann::json({{"error", {
+                {"type", "invalid_request_error"},
+                {"code", "context_length_exceeded"},
+                {"message", "Prompt exceeds max_context (" + std::to_string(prompt_ids.size()) + " >= " + std::to_string(engine_.max_seq_len()) + ")"},
+                {"prompt_tokens", prompt_ids.size()},
+                {"max_context", engine_.max_seq_len()}
+            }}}).dump(), "application/json");
+            return;
+        }
         uint64_t rng = 0x517CC1B727220A95ULL ^ (rid * 0x9E3779B97F4A7C15ULL);
 
-        const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr);
+        if (prompt_ids.empty()) {
+            res.status = 400;
+            res.set_content(nlohmann::json({{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", "Empty prompt"}}}}).dump(), "application/json");
+            return;
+        }
+        if (static_cast<int>(prompt_ids.size()) >= engine_.max_seq_len()) {
+            res.status = 400;
+            res.set_content(nlohmann::json({{"type", "error"}, {"error", {
+                {"type", "invalid_request_error"},
+                {"code", "context_length_exceeded"},
+                {"message", "Prompt exceeds max_context (" + std::to_string(prompt_ids.size()) + " >= " + std::to_string(engine_.max_seq_len()) + ")"},
+                {"prompt_tokens", prompt_ids.size()},
+                {"max_context", engine_.max_seq_len()}
+            }}}).dump(), "application/json");
+            return;
+        }
+        if (req.is_connection_closed && req.is_connection_closed()) {
+            res.status = 499;
+            return;
+        }
+        const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr, true,
+                                      [&req]() { return req.is_connection_closed && req.is_connection_closed(); });
         const std::string raw = tok_.decode(gr.gen_ids, false);
         const auto parsed = parse_muse_glimmer_response(raw);
 
@@ -1477,6 +1787,9 @@ void MuseGlimmerHttpServer::run() {
         const std::string stop_reason = !parsed.tool_calls.empty() ? "tool_use"
                                       : (gr.finish_reason == "stop" ? "end_turn" : "max_tokens");
 
+        http_common::set_nefon_telemetry_headers(
+            res, gr.prefix_hit, gr.prefix_miss_reason, gr.spec_accepted, gr.spec_steps);
+
         if (!stream) {
             nlohmann::json resp = {
                 {"id", "msg_muse_" + std::to_string(rid)},
@@ -1488,7 +1801,8 @@ void MuseGlimmerHttpServer::run() {
                 {"stop_sequence", nullptr},
                 {"usage", {
                     {"input_tokens", prompt_ids.size()},
-                    {"output_tokens", gr.gen_ids.size()}
+                    {"output_tokens", gr.gen_ids.size()},
+                    {"cache_read_input_tokens", gr.prefix_hit}
                 }}
             };
             res.set_content(resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
@@ -1503,7 +1817,7 @@ void MuseGlimmerHttpServer::run() {
                 {"id", msg_id}, {"type", "message"}, {"role", "assistant"},
                 {"model", model}, {"content", nlohmann::json::array()},
                 {"stop_reason", nullptr}, {"stop_sequence", nullptr},
-                {"usage", {{"input_tokens", prompt_ids.size()}, {"output_tokens", 0}}}
+                {"usage", {{"input_tokens", prompt_ids.size()}, {"cache_read_input_tokens", gr.prefix_hit}, {"output_tokens", 0}}}
             }}
         });
         for (size_t idx = 0; idx < content.size(); ++idx) {
@@ -1578,6 +1892,17 @@ void MuseGlimmerHttpServer::run() {
             res.set_content(nlohmann::json({{"error", {{"message", e.what()}}}}).dump(), "application/json");
             return;
         }
+        const std::string nc_hdr = req.get_header_value("X-Nefon-No-Cache");
+        const bool no_cache = (nc_hdr == "1" || nc_hdr == "true");
+        no_cache_req_.store(no_cache, std::memory_order_relaxed);
+        const std::string sid = req.get_header_value("X-Nefon-Session-Id");
+        if (!no_cache && !sid.empty()) {
+            std::lock_guard<std::mutex> lk(stats_mtx_);
+            session_switched_.store(!last_session_id_.empty() && last_session_id_ != sid, std::memory_order_relaxed);
+            last_session_id_ = sid;
+        } else {
+            session_switched_.store(false, std::memory_order_relaxed);
+        }
         const uint64_t rid = ++req_count_;
         const std::string model = body.value("model", cfg_.model_id);
         const bool stream = body.value("stream", false);
@@ -1594,13 +1919,29 @@ void MuseGlimmerHttpServer::run() {
         if (tok_.bos_token_id() >= 0 && (prompt_ids.empty() || prompt_ids[0] != tok_.bos_token_id())) {
             prompt_ids.insert(prompt_ids.begin(), tok_.bos_token_id());
         }
+        if (static_cast<int>(prompt_ids.size()) >= engine_.max_seq_len()) {
+            res.status = 400;
+            res.set_content(nlohmann::json({{"error", {
+                {"type", "invalid_request_error"},
+                {"code", "context_length_exceeded"},
+                {"message", "Prompt exceeds max_context (" + std::to_string(prompt_ids.size()) + " >= " + std::to_string(engine_.max_seq_len()) + ")"},
+                {"prompt_tokens", prompt_ids.size()},
+                {"max_context", engine_.max_seq_len()}
+            }}}).dump(), "application/json");
+            return;
+        }
         uint64_t rng = 0x517CC1B727220A95ULL ^ (rid * 0x9E3779B97F4A7C15ULL);
         if (body.contains("seed") && body["seed"].is_number_integer()) {
             rng = body["seed"].get<uint64_t>() | 1ULL;
         }
 
         if (!stream) {
-            const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr);
+            if (req.is_connection_closed && req.is_connection_closed()) {
+                res.status = 499;
+                return;
+            }
+            const auto gr = run_generation(rid, prompt_ids, params, rng, nullptr, true,
+                                          [&req]() { return req.is_connection_closed && req.is_connection_closed(); });
             std::string raw = tok_.decode(gr.gen_ids, false);
             if (!gr.matched_stop_sequence.empty() && raw.size() >= gr.matched_stop_sequence.size()) {
                 raw.resize(raw.size() - gr.matched_stop_sequence.size());
@@ -1664,9 +2005,32 @@ void MuseGlimmerHttpServer::run() {
             });
     });
 
+    last_activity_s_.store(static_cast<int64_t>(std::time(nullptr)), std::memory_order_relaxed);
+    std::atomic<bool> idle_stop{false};
+    std::thread idle_th;
+    if (cfg_.idle_exit_s > 0) {
+        idle_th = std::thread([this, &idle_stop]() {
+            while (!idle_stop.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                if (idle_stop.load(std::memory_order_relaxed)) break;
+                if (!active_busy_.load(std::memory_order_relaxed) &&
+                    queue_depth_.load(std::memory_order_relaxed) == 0) {
+                    const int64_t now_s = static_cast<int64_t>(std::time(nullptr));
+                    const int64_t last_s = last_activity_s_.load(std::memory_order_relaxed);
+                    if (last_s > 0 && (now_s - last_s) >= cfg_.idle_exit_s) {
+                        std::fprintf(stderr, "[MuseGlimmerHttpServer] Idle for %ds; shutting down cleanly.\n", cfg_.idle_exit_s);
+                        svr_->stop();
+                        break;
+                    }
+                }
+            }
+        });
+    }
     std::fprintf(stderr, "[MuseGlimmerHttpServer] Listening on http://%s:%d (model_id='%s')\n",
                  cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
     svr_->listen(cfg_.host, cfg_.port);
+    idle_stop.store(true, std::memory_order_relaxed);
+    if (idle_th.joinable()) idle_th.join();
     {
         std::lock_guard<std::mutex> lk(batch_mtx_);
         batch_stop_ = true;

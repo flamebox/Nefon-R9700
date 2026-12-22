@@ -100,6 +100,13 @@ public:
         float* h_topk_vals,
         float* d_taps_out = nullptr);
 
+    // 3-branch speculative tree verification support (B=16).
+    void set_tree_mode(bool enabled);
+    bool tree_mode() const { return tree_mode_; }
+    void commit_tree_slots(
+        int base_pos, const int* slots, int k_acc,
+        const int64_t* accepted_tokens, float* d_taps, int taps_stride);
+
     // Multi-slot continuous-batching API (`max_batch_slots_ > 1`).
     int max_batch_slots() const { return max_batch_slots_; }
     int slot_pos(int slot) const { return (slot >= 0 && slot < max_batch_slots_) ? slot_pos_[size_t(slot)] : 0; }
@@ -121,13 +128,18 @@ public:
     const float* out_norm_ptr() const { return w_out_norm_; }
     const float* hidden_buffer() const { return d_x_; }
     uint32_t embed_type() const { return w_embd_.type; }
+    bool embed_is_q4k_t16() const { return w_embd_.is_q4k_t16; }
+    bool embed_is_q4k_t16_kmaj() const { return w_embd_.is_q4k_t16_kmaj; }
     const void* output_ptr() const { return w_output_.ptr; }
     uint32_t output_type() const { return w_output_.type; }
+    bool output_is_q4k_t16() const { return w_output_.is_q4k_t16; }
+    bool output_is_q4k_t16_kmaj() const { return w_output_.is_q4k_t16_kmaj; }
     cudaStream_t stream() const { return stream_; }
     cublasHandle_t cublas() const { return cublas_; }
 
     bool is_initialized() const { return initialized_; }
     bool is_exl3() const { return is_exl3_; }
+    bool use_kvarn_global() const { return use_kvarn_global_; }
     int logits_stride() const { return (w_output_.rows > cfg_.vocab_size) ? w_output_.rows : cfg_.vocab_size; }
     void output_exl3_logits_to(const float* d_x_norm, float* d_logits_out, int B, cudaStream_t stream = nullptr);
     void output_exl3_logits_f16_to(const float* d_x_norm, __half* d_logits_out, int B, cudaStream_t stream = nullptr);
@@ -158,6 +170,8 @@ private:
         int cols      = 0;
         Exl3Linear exl3{};
         bool is_exl3  = false;
+        bool is_q4k_t16 = false;
+        bool is_q4k_t16_kmaj = false;
     };
 
     struct LoraProj {
@@ -186,6 +200,7 @@ private:
     QuantWeight upload_tensor(const std::string& name, int rows, int cols);
     float* upload_f32_required(const std::string& name, size_t expected_elems);
     void linear_f32(const QuantWeight& w, const float* d_x, float* d_y, int M);
+    void linear_bf16_in(const QuantWeight& w, const __nv_bfloat16* d_x_bf16, float* d_y, int M);
     void output_logits_f32(const float* d_x_norm, int B);
     void ensure_slot_pages(int slot_id, int needed_tokens);
     void run_layer_range(int l_begin, int l_end, int M, int past_len);
@@ -273,6 +288,9 @@ private:
     int32_t* d_topk_ids_    = nullptr;
     float* d_topk_vals_     = nullptr;
     int32_t* d_cur_pos_     = nullptr;
+    uint32_t* d_tree_mask_  = nullptr;
+    int32_t* d_tree_depth_  = nullptr;
+    int32_t* d_tree_slots_  = nullptr;
     float* d_attn_partial_  = nullptr;
     float* d_x_             = nullptr;
     float* d_x_norm_      = nullptr;
@@ -326,6 +344,15 @@ private:
     int verify_graph_b_                = 0;
     float* verify_topk_taps_           = nullptr;
     int verify_topk_b_                 = 0;
+    cudaGraphExec_t verify_tree_graph_      = nullptr;
+    cudaGraphExec_t verify_topk_tree_graph_ = nullptr;
+    float* verify_tree_graph_taps_          = nullptr;
+    int verify_tree_graph_b_                = 0;
+    float* verify_topk_tree_taps_           = nullptr;
+    int verify_topk_tree_b_                 = 0;
+    bool tree_mode_                         = false;
+    bool verify_tree_active_                = false;
+    bool tree_tables_uploaded_              = false;
     cudaGraphExec_t batched_graphs_[17] = {};
 
     bool enable_photon_     = false;

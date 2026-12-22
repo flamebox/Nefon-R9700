@@ -26,3 +26,4 @@
 #define cublasSetStream hipblasSetStream
 #define cublasSetWorkspace hipblasSetWorkspace
 #define cublasStatus_t hipblasStatus_t
+#define cudaDataType hipDataType

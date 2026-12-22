@@ -1,6 +1,7 @@
 #pragma once
 
 #include "http_server.hpp"
+#include "http_common.hpp"
 #include "muse_glimmer_chat.hpp"
 #include "muse_glimmer_dflash2.cuh"
 #include "muse_glimmer_engine.hpp"
@@ -54,6 +55,7 @@ struct MuseGlimmerGenResult {
     std::string finish_reason = "length";
     std::string matched_stop_sequence;
     size_t prefix_hit = 0;
+    std::string prefix_miss_reason = "hit";
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     uint64_t spec_steps = 0;
@@ -98,7 +100,8 @@ private:
         const MuseGlimmerGenParams& params,
         uint64_t& rng_state,
         const std::function<bool(int64_t)>& on_token,
-        bool allow_batch = true);
+        bool allow_batch = true,
+        const std::function<bool()>& should_abort = {});
 
     struct BatchRequest;
     MuseGlimmerGenResult run_batched_generation(
@@ -130,6 +133,14 @@ private:
     std::atomic<uint64_t> total_spec_accepted_{0};
     std::atomic<uint64_t> total_prefill_us_{0};
     std::atomic<uint64_t> total_decode_us_{0};
+    std::atomic<uint64_t> total_tool_calls_{0};
+    std::atomic<uint64_t> queue_depth_{0};
+    std::atomic<int64_t> last_activity_s_{0};
+    std::atomic<bool> session_switched_{false};
+    std::atomic<bool> no_cache_req_{false};
+    std::string last_session_id_;
+    std::string last_prefix_diff_snippet_;
+    http_common::LogRingBuffer log_ring_{128};
     std::chrono::steady_clock::time_point start_time_ = std::chrono::steady_clock::now();
 
     struct RecentRecord {
@@ -138,6 +149,7 @@ private:
         std::string api = "oai";
         size_t in_tokens = 0;
         size_t prefix_hit = 0;
+        std::string prefix_miss_reason;
         size_t out_tokens = 0;
         double prefill_ms = 0.0;
         double decode_tps = 0.0;
@@ -154,6 +166,7 @@ private:
     };
     std::mutex stats_mtx_;
     std::deque<RecentRecord> recent_records_;
+    std::string last_prefix_miss_reason_ = "cold_empty";
     std::deque<LifetimeBucket> history_buckets_;
     std::atomic<bool> active_busy_{false};
     std::atomic<uint64_t> active_req_id_{0};

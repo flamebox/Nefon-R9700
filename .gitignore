@@ -7,8 +7,11 @@ nefon/build-*/
 *.bin
 model/
 model2/
+/models/
 /start-nefon.sh
 /start-nefon-model2.sh
+/start-nefon-agentic387.sh
 /build/
 /build-*/
 .rocprofv3/
+.venv-exl3/

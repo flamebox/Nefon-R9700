@@ -969,8 +969,59 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     }
 
     // 1. Static Contiguous GPU Arena (zero runtime cudaMalloc after init!)
+#if defined(NEFON_USE_HIP)
+    // 1a. VRAM headroom guard (HIP only).
+    //     The ROCm runtime loads kernel modules lazily AT RUNTIME: every distinct
+    //     hipBLASLt Tensile solution (one code object per problem type / tile config)
+    //     is module-loaded on first use, and the code object must be backed by VRAM.
+    //     When the static arena leaves ~0 free VRAM those loads fail with
+    //       "hipModuleLoad failed ... no kernel image is available for execution on the device"
+    //       -> "getKernel failed ... named symbol not found" -> "launchKernel failed"
+    //     and the runtime dispatches an invalid kernel: the GPU traps with
+    //     HSA_STATUS_ERROR_ILLEGAL_INSTRUCTION, the queue aborts, and the whole HIP
+    //     context is poisoned -> every later request dies with "unspecified launch
+    //     failure" (see engine.cu cudaMemsetAsync(kv_.d_lazy_max_blk) error path).
+    //     Keep a hard headroom so runtime module loads + scratch always fit.
+    {
+        static const size_t kHeadroomMiB = []() {
+            const char* s = std::getenv("NEFON_VRAM_HEADROOM_MIB");
+            return s ? (size_t)std::max(256, std::atoi(s)) : (size_t)2048;
+        }();
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > 0) {
+            const size_t headroom_b = kHeadroomMiB << 20;
+            const size_t max_arena_b = (free_b > headroom_b) ? (free_b - headroom_b) : 0;
+            if (max_arena_b > 0 && target_arena_bytes > max_arena_b) {
+                const size_t clamped_b = (max_arena_b >> 20) << 20;  // keep MiB alignment
+                std::fprintf(stderr,
+                             "[Arena] VRAM headroom guard: clamping static arena %.1f MiB -> %.1f MiB "
+                             "(free before init %.1f MiB, reserve %.0f MiB; set NEFON_VRAM_HEADROOM_MIB to override)\n",
+                             double(target_arena_bytes) / (1024.0 * 1024.0),
+                             double(clamped_b) / (1024.0 * 1024.0),
+                             double(free_b) / (1024.0 * 1024.0),
+                             double(kHeadroomMiB));
+                target_arena_bytes = clamped_b;
+            }
+        }
+    }
+#endif
     arena_.init(cfg_.device_id, target_arena_bytes);
     arena_.enable_l2_persistence((45ULL << 20) / 10); // 4.5 MiB (auto-clamped to device max ~4.12 MiB)
+    {
+        size_t free_after = 0, total_after = 0;
+        if (cudaMemGetInfo(&free_after, &total_after) == cudaSuccess) {
+            std::fprintf(stderr, "[Arena] free VRAM after init: %.1f MiB / %.1f MiB total\n",
+                         double(free_after) / (1024.0 * 1024.0),
+                         double(total_after) / (1024.0 * 1024.0));
+            if (free_after < (256ULL << 20)) {
+                std::fprintf(stderr,
+                             "[Arena] WARNING: less than 256 MiB of VRAM left after init. ROCm loads "
+                             "kernel modules lazily at runtime; running out of VRAM makes those loads "
+                             "fail and aborts the GPU queue (HSA_STATUS_ERROR_ILLEGAL_INSTRUCTION). "
+                             "Lower --vram-arena-mib.\n");
+            }
+        }
+    }
 
     // 2. Host 2 MB HugePages DMA Subsystem (10.07 GiB Engram + 0.95 GiB Embed + optional Prefix Ring/Tier2)
     host_dma_.init(cfg_.device_id, cfg_.max_prefill_chunk, cfg_.strict_hugepages,

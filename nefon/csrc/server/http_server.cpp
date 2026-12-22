@@ -16,6 +16,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <ctime>
 #include <deque>
@@ -360,6 +361,24 @@ void respond_invalid_visual(httplib::Response& res, const std::string& client_me
             {"param", "messages"},
             {"code", code}
         }}}.dump(), "application/json");
+    }
+}
+
+// A ROCm/HIP queue abort (GPU trap, or a kernel-module load that failed because the
+// GPU was out of VRAM) poisons the whole HIP context: every later request then dies
+// with the same opaque "unspecified launch failure". Say so once, loudly, instead of
+// emitting an identical error line per request.
+void log_engine_error(unsigned long long req_seq, const char* what) {
+    std::fprintf(stderr, "[Req #%llu SSE ERROR] %s\n", req_seq, what);
+    if (what && (std::strstr(what, "unspecified launch failure") ||
+                 std::strstr(what, "illegal instruction") ||
+                 std::strstr(what, "no kernel image is available"))) {
+        std::fprintf(stderr,
+                     "[Req #%llu] GPU context lost: the ROCm queue was aborted (GPU trap, or a kernel "
+                     "module load that failed because VRAM was exhausted). Every subsequent request will "
+                     "fail with the same error until the process is restarted. Check free VRAM "
+                     "(--vram-arena-mib / NEFON_VRAM_HEADROOM_MIB).\n",
+                     req_seq);
     }
 }
 
@@ -2171,7 +2190,7 @@ void OpenAiHttpServer::run() {
                         sink.done();
                     } catch (const std::exception& e) {
                         ++err_count_;
-                        std::fprintf(stderr, "[Req #%llu SSE ERROR] %s\n", static_cast<unsigned long long>(rseq), e.what());
+                        log_engine_error(static_cast<unsigned long long>(rseq), e.what());
                         if (sink.is_writable()) {
                             std::string err_sse = "data: " + nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump() + "\n\ndata: [DONE]\n\n";
                             sink.write(err_sse.data(), err_sse.size());
@@ -2485,7 +2504,7 @@ void OpenAiHttpServer::run() {
                     sink.done();
                 } catch (const std::exception& e) {
                     ++err_count_;
-                    std::fprintf(stderr, "[Req #%llu SSE ERROR] %s\n", static_cast<unsigned long long>(rseq), e.what());
+                    log_engine_error(static_cast<unsigned long long>(rseq), e.what());
                     if (sink.is_writable()) {
                         std::string err_sse = "data: " + nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump() + "\n\ndata: [DONE]\n\n";
                         sink.write(err_sse.data(), err_sse.size());
@@ -3227,6 +3246,12 @@ void OpenAiHttpServer::run() {
                 } catch (const std::exception& e) {
                     ++err_count_;
                     std::fprintf(stderr, "[Anthropic #%llu SSE ERROR] %s\n", static_cast<unsigned long long>(rseq), e.what());
+                    if (e.what() && (std::strstr(e.what(), "unspecified launch failure") ||
+                                     std::strstr(e.what(), "illegal instruction"))) {
+                        std::fprintf(stderr,
+                                     "[Anthropic #%llu] GPU context lost: the ROCm queue was aborted; restart nefon-serve.\n",
+                                     static_cast<unsigned long long>(rseq));
+                    }
                     if (sink.is_writable()) {
                         std::string err_sse = "event: error\ndata: " + nlohmann::json{
                             {"type", "error"},

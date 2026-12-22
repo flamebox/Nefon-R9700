@@ -924,6 +924,8 @@ void test_multiuser_and_l3_spill(int device) {
         // 7d. Restart persistence: graceful shutdown spills remaining live L2 leaves to disk,
         //     then a brand new PrefixRingCache mounting the same spill_dir recovers userA!
         ring_l3.spill_all_live_to_disk();
+        // Graceful shutdown releases the exclusive spill-dir .lock so a new process/ring can mount it.
+        ring_l3.disk_spill().release();
         {
             PrefixRingCache ring_restarted;
             ring_restarted.init(mem.p, ring_bytes);

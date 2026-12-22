@@ -2,10 +2,14 @@
 #include "arena_allocator.cuh"
 #include "hyperfold_config.hpp"
 
+#if defined(_WIN32)
+#include "win_compat.hpp"
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -29,18 +33,41 @@ void SafetensorsLoader::close() {
         h_stage_ = nullptr;
     }
     for (auto& f : files_) {
+#if defined(_WIN32)
+        hf::win::FileMap fm;
+        fm.addr    = f.addr;
+        fm.size    = f.size;
+        fm.file    = static_cast<HANDLE>(f.win_file);
+        fm.mapping = static_cast<HANDLE>(f.win_mapping);
+        hf::win::unmap_file(fm);
+#else
         if (f.addr != nullptr && f.addr != MAP_FAILED) {
             munmap(f.addr, f.size);
         }
         if (f.fd >= 0) {
             ::close(f.fd);
         }
+#endif
     }
     files_.clear();
     tensors_.clear();
 }
 
 void SafetensorsLoader::add_file(const std::string& path) {
+#if defined(_WIN32)
+    hf::win::FileMap fm;
+    std::string err;
+    if (!hf::win::map_file_read(path, fm, err)) {
+        throw std::runtime_error("SafetensorsLoader: " + err);
+    }
+    int fd = -1;
+    size_t fsize = fm.size;
+    void* addr = fm.addr;
+    if (fsize < 8) {
+        hf::win::unmap_file(fm);
+        throw std::runtime_error("SafetensorsLoader: invalid file size " + path);
+    }
+#else
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         throw std::runtime_error("SafetensorsLoader: failed to open " + path);
@@ -56,12 +83,17 @@ void SafetensorsLoader::add_file(const std::string& path) {
         ::close(fd);
         throw std::runtime_error("SafetensorsLoader: mmap failed for " + path);
     }
+#endif
 
     uint64_t hdr_len = 0;
     std::memcpy(&hdr_len, addr, sizeof(uint64_t));
     if (8 + hdr_len > fsize) {
+#if defined(_WIN32)
+        hf::win::unmap_file(fm);
+#else
         munmap(addr, fsize);
         ::close(fd);
+#endif
         throw std::runtime_error("SafetensorsLoader: corrupt header length in " + path);
     }
 
@@ -70,7 +102,11 @@ void SafetensorsLoader::add_file(const std::string& path) {
     const size_t data_base = 8 + static_cast<size_t>(hdr_len);
 
     int fidx = static_cast<int>(files_.size());
+#if defined(_WIN32)
+    files_.push_back(MappedFile{path, fd, addr, fsize, fm.file, fm.mapping});
+#else
     files_.push_back(MappedFile{path, fd, addr, fsize});
+#endif
 
     for (auto it = j.begin(); it != j.end(); ++it) {
         if (it.key() == "__metadata__") continue;
@@ -85,6 +121,19 @@ void SafetensorsLoader::add_file(const std::string& path) {
         info.nbytes = offs[1] - offs[0];
         tensors_.emplace(info.name, std::move(info));
     }
+}
+
+void SafetensorsLoader::open_files(const std::vector<std::string>& shard_paths) {
+    close();
+    if (shard_paths.empty()) {
+        throw std::runtime_error("SafetensorsLoader: no shard paths provided");
+    }
+    for (const auto& p : shard_paths) {
+        add_file(p);
+    }
+    HF_CUDA_CHECK(cudaHostAlloc(&h_stage_, STAGE_BYTES, cudaHostAllocDefault));
+    std::fprintf(stderr, "[Loader] Indexed %zu safetensors files (%zu tensors)\n",
+                 files_.size(), tensors_.size());
 }
 
 void SafetensorsLoader::open_directory(const std::string& model_dir) {

@@ -7,9 +7,13 @@
 #include <filesystem>
 #include <regex>
 #include <stdexcept>
+#if defined(_WIN32)
+#include "win_compat.hpp"
+#else
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace hf {
 
@@ -170,12 +174,23 @@ GgufLoader::~GgufLoader() {
 
 void GgufLoader::close() {
     for (auto& s : shards_) {
+#if defined(_WIN32)
+        if (s.addr) {
+            hf::win::FileMap fm;
+            fm.addr    = s.addr;
+            fm.size    = s.size;
+            fm.file    = static_cast<HANDLE>(s.win_file);
+            fm.mapping = static_cast<HANDLE>(s.win_mapping);
+            hf::win::unmap_file(fm);
+        }
+#else
         if (s.addr && s.addr != MAP_FAILED) {
             munmap(s.addr, s.size);
         }
         if (s.fd >= 0) {
             ::close(s.fd);
         }
+#endif
     }
     shards_.clear();
     kv_str_.clear();
@@ -189,6 +204,21 @@ void GgufLoader::close() {
 void GgufLoader::open_one_shard(const std::string& path, bool load_kv) {
     Shard sh;
     sh.path = path;
+#if defined(_WIN32)
+    hf::win::FileMap fm;
+    std::string err;
+    if (!hf::win::map_file_read(path, fm, err)) {
+        throw std::runtime_error("GgufLoader: " + err);
+    }
+    sh.size        = fm.size;
+    sh.addr        = fm.addr;
+    sh.win_file    = fm.file;
+    sh.win_mapping = fm.mapping;
+    if (sh.size < 24) {
+        hf::win::unmap_file(fm);
+        throw std::runtime_error("GgufLoader: invalid file " + path);
+    }
+#else
     sh.fd = ::open(path.c_str(), O_RDONLY);
     if (sh.fd < 0) {
         throw std::runtime_error("GgufLoader: failed to open " + path);
@@ -204,6 +234,7 @@ void GgufLoader::open_one_shard(const std::string& path, bool load_kv) {
         ::close(sh.fd);
         throw std::runtime_error("GgufLoader: mmap failed for " + path);
     }
+#endif
 
     const int shard_idx = static_cast<int>(shards_.size());
     shards_.push_back(sh);
@@ -417,15 +448,33 @@ std::string GgufLoader::peek_architecture(const std::string& path) {
     try {
         const auto shard_paths = discover_gguf_shards(path);
         const std::string& p = shard_paths.front();
+        void* addr = nullptr;
+        size_t map_len = 0;
+#if defined(_WIN32)
+        HANDLE h = ::CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return "";
+        LARGE_INTEGER fsz{};
+        if (!::GetFileSizeEx(h, &fsz) || fsz.QuadPart < 24) { ::CloseHandle(h); return ""; }
+        // Map up to first 64 MiB (always covers GGUF KV header, even with 248K vocab)
+        map_len = std::min<size_t>(size_t(fsz.QuadPart), 64ULL << 20);
+        HANDLE m = ::CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        ::CloseHandle(h);
+        if (!m) return "";
+        addr = ::MapViewOfFile(m, FILE_MAP_READ, 0, 0, map_len);
+        ::CloseHandle(m);
+#else
         int fd = ::open(p.c_str(), O_RDONLY);
         if (fd < 0) return "";
         struct stat st{};
         if (fstat(fd, &st) != 0 || st.st_size < 24) { ::close(fd); return ""; }
         // Map up to first 64 MiB (always covers GGUF KV header, even with 248K vocab)
-        const size_t map_len = std::min<size_t>(size_t(st.st_size), 64ULL << 20);
-        void* addr = mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+        map_len = std::min<size_t>(size_t(st.st_size), 64ULL << 20);
+        addr = mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
         ::close(fd);
         if (addr == MAP_FAILED) return "";
+#endif
+        if (!addr) return "";
         std::string arch;
         try {
             MemReader r(static_cast<const uint8_t*>(addr), map_len);
@@ -446,7 +495,11 @@ std::string GgufLoader::peek_architecture(const std::string& path) {
                 }
             }
         } catch (...) {}
+#if defined(_WIN32)
+        ::UnmapViewOfFile(addr);
+#else
         munmap(addr, map_len);
+#endif
         return arch;
     } catch (...) {
         return "";

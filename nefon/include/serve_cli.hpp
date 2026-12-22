@@ -9,6 +9,9 @@
 
 #include "http_server.hpp"
 #include "hyperfold_config.hpp"
+#if defined(_WIN32)
+#include "win_compat.hpp"
+#endif
 
 namespace hf {
 
@@ -41,6 +44,8 @@ struct ServeCliOptions {
     float moe_tail_skip = 0.0f;         // 0.0 = 100% lossless; e.g. 0.06 skips cold VRAM misses with weight < 0.06
     std::string hc_quant = "q8";        // "q8" (default, lossless), "q4" (-300 MiB opt-in), "bf16"
     std::string draft_model_path;       // Optional compact GGUF draft model for speculative decoding
+    std::string mtp1_model_path;        // Optional Muse-Glimmer MTP-1 GGUF head (--mtp1-model)
+    bool enable_dflash2 = true;         // Auto-enable DFlash-2 when available (--no-dflash2 to disable)
     std::string mmproj_path;            // Optional GGUF multimodal vision projector (mmproj-*.gguf)
     int photon_compress = 0;            // 0 = default (4); 2, 4, or 8 for Qwen4Exp Post-L2 PHOTON
 };
@@ -155,10 +160,23 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             if (gib < 1) throw std::invalid_argument("--prefix-spill-gib must be >= 1");
             opt.ecfg.prefix_spill_gib = gib;
         }
+        // --ssd-kv-dir / --ssd-kv-gib are the 3-tier research names of the L3 spillover (same mechanism).
+        else if (a == "--ssd-kv-dir") opt.ecfg.prefix_spill_dir = next();
+        else if (a == "--ssd-kv-gib") {
+            size_t gib = static_cast<size_t>(std::stoull(next()));
+            if (gib < 1) throw std::invalid_argument("--ssd-kv-gib must be >= 1");
+            opt.ecfg.prefix_spill_gib = gib;
+        }
         else if (a == "--tier2-kv") opt.ecfg.alloc_tier2_cold_kv = true;
+        else if (a == "--tier2-max-tokens") opt.ecfg.tier2_max_tokens = std::stoi(next());
+        else if (a == "--t2-cache-blks") opt.ecfg.t2_cache_blks = std::stoi(next());
+        else if (a == "--t2-idx-fp16") { opt.ecfg.t2_idx_int8 = false; opt.ecfg.t2_idx_explicit = true; }
+        else if (a == "--t2-idx-int8") { opt.ecfg.t2_idx_int8 = true; opt.ecfg.t2_idx_explicit = true; }
+        else if (a == "--min-vram") opt.ecfg.min_vram = true;
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
+        else if (a == "--no-dflash2") { opt.enable_dflash2 = false; }
         else if (a == "--draft-k") { opt.ecfg.dfly2_draft_k = std::stoi(next()); opt.ecfg.dfly2_draft_k_explicit = true; }
         else if (a == "--no-ngram-draft") { opt.ecfg.ngram_draft = false; opt.scfg.ngram_draft = false; }
         else if (a == "--temperature") {
@@ -217,9 +235,9 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--prefill-chunk") {
             int ch = std::stoi(next());
-            if (ch < 64 || ch > 4096) throw std::invalid_argument("--prefill-chunk must be in [64, 4096]");
+            if (ch < 64 || ch > 16384) throw std::invalid_argument("--prefill-chunk must be in [64, 16384]");
             opt.prefill_chunk = ch;
-            opt.ecfg.max_prefill_chunk = ch;
+            opt.ecfg.max_prefill_chunk = std::min(ch, 4096);
         }
         else if (a == "--exl3-cublas") {
             int m = std::stoi(next());
@@ -264,7 +282,13 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--no-photon-v4-mask") opt.photon_v4_mask = 0;
         else if (a == "--photon-dsa-debug") opt.photon_dsa_debug = 1;
         else if (a == "--vram-kv-cap") opt.ecfg.vram_kv_cap_override = std::stoi(next());
-        else if (a == "--vram-arena-mib") { opt.ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next())); opt.vram_arena_explicit = true; }
+        else if (a == "--vram-arena-mib") {
+            size_t mib = static_cast<size_t>(std::stoull(next()));
+            if (mib == 0) throw std::invalid_argument("--vram-arena-mib must be > 0");
+            opt.ecfg.vram_arena_mib = mib;
+            opt.ecfg.vram_arena_explicit = true;
+            opt.vram_arena_explicit = true;  // keep ServeCliOptions flag in sync for main_serve.cpp arena sizing
+        }
         else if (a == "--moe-ram-gib") opt.ecfg.moe_ram_gib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--moe-tail-skip") {
             float ts = std::stof(next());
@@ -279,6 +303,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.hc_quant = q;
         }
         else if (a == "--draft-model") opt.draft_model_path = next();
+        else if (a == "--mtp1-model") opt.mtp1_model_path = next();
         else if (a == "--mmproj") opt.mmproj_path = next();
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
         else if (a == "--mtp-kv-tokens") {
@@ -332,6 +357,9 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--web-search") opt.scfg.web_search_enabled = true;
         else if (a == "--no-web-search") opt.scfg.web_search_enabled = false;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
+        else if (a == "--memory-dir") opt.scfg.memory_dir = next();
+        else if (a == "--memory-acl") opt.scfg.memory_acl = next();
+        else if (a == "--memory-acl-strict-chat") opt.scfg.memory_acl_strict_chat = true;
         else if (a == "--max-batch") {
             int mb = std::stoi(next());
             if (mb < 1 || mb > 8) throw std::invalid_argument("--max-batch must be in [1, 8]");
@@ -353,6 +381,15 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.unknown_flags.push_back(a);
         }
     }
+    // Opt-in --min-vram preset: activates minimal-VRAM 500K context mode (Tier-2 DRAM + INT8 idx + tight arena)
+    // without changing any defaults when --min-vram is NOT passed.
+    if (opt.ecfg.min_vram) {
+        opt.ecfg.alloc_tier2_cold_kv = true;
+        if (!opt.ecfg.t2_idx_explicit) opt.ecfg.t2_idx_int8 = true;
+        if (opt.ecfg.tier2_max_tokens <= 0) opt.ecfg.tier2_max_tokens = 512000;
+        if (opt.ecfg.vram_kv_cap_override <= 0) opt.ecfg.vram_kv_cap_override = 2048;
+        if (opt.ecfg.t2_cache_blks < 0) opt.ecfg.t2_cache_blks = 12288;
+    }
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
     if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)
         throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
@@ -365,8 +402,10 @@ inline void print_serve_usage() {
     std::printf("Usage: nefon-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
-                "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] [--tier2-kv] [--mtp] [--no-ngram-draft] "
-                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-scale 1.0] "
+                "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
+                "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
+                "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--no-ngram-draft] "
+                "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--no-dflash2] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-scale 1.0] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon|photon-dsa|photon-dsa-fast>] "
                 "[--prefill-chunk <N>] [--exl3-cublas <0..3>] [--moe-fused-gather|--no-moe-fused-gather] [--moe-tile-m <16|32|64>] "
@@ -376,7 +415,7 @@ inline void print_serve_usage() {
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--mtp-kv-tokens <tok>] [--default-max-tokens 4096] "
                 "[--temperature <f>] [--top-p <f>] [--top-k <n>] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
-                "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] "
+                "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] [--mtp1-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"

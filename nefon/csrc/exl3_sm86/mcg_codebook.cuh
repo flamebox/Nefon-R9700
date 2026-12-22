@@ -133,7 +133,13 @@ __device__ __forceinline__ void dq8_mul1_6bit_vara_mma_a(
 
 // Number of uint32 words in one 16x16 EXL3 trellis tile for `K_BITS` bits/weight.
 template <int K_BITS>
-__host__ __device__ constexpr int exl3_tile_u32() { return 8 * K_BITS; }
+__host__ __device__ constexpr int exl3_tile_u32() {
+    if constexpr (K_BITS == 15 || K_BITS == 25 || K_BITS == 35) {
+        return 4 * (K_BITS / 5); // half-integer K = (K_BITS/5)/2 -> 12, 20, 28 u32/tile
+    } else {
+        return 8 * K_BITS;       // integer K -> 16, 24, 32, 40, 48, 64 u32/tile
+    }
+}
 
 // Extract the 16-bit tail-biting trellis state for weight `t` (0..255) from one
 // 16x16 tile packed as 16*K_BITS int16 / 8*K_BITS uint32 words. Matches the
@@ -215,6 +221,10 @@ __device__ __forceinline__ void dq8_mul1_kbit_reg_mma_a(
     a3 = *reinterpret_cast<const uint32_t*>(&f11);
 }
 
+__device__ __forceinline__ uint32_t fsh_u32(uint32_t lo, uint32_t hi, int shift) {
+    return static_cast<uint32_t>(((static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo)) >> shift);
+}
+
 // Generic k-bit EXL3 mul1 tile decode -> Ampere m16n8k16 Operand-A fragment.
 // 4-bit and 6-bit dispatch to the existing hand-tuned paths (zero-overhead
 // compile-time equivalence); 3/5-bit use the 3-word lane metadata fast path;
@@ -230,6 +240,49 @@ __device__ __forceinline__ void dq8_mul1_kbit_ldg_mma_a(
     } else if constexpr (K_BITS == 6) {
         Dq6LaneMeta m6(lane_id);
         dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
+    } else if constexpr (K_BITS == 15 || K_BITS == 25 || K_BITS == 35) {
+        constexpr int K2 = K_BITS / 5;
+        constexpr int KA = K2 / 2;
+        constexpr int NW = 4 * K2;
+        constexpr int span = 18 + 3 * KA;
+        const int e7 = (lane_id * 4 + 4) * K2 + 128 * K2;
+        uint32_t s[8];
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int e = e7 - (1 - g) * 2 * K2;
+            const int hi = (e - 1) >> 5;
+            const int lo = (e - span) >> 5;
+            const int sh = ((hi + 1) << 5) - e;
+            const uint32_t x = fsh_u32(__ldg(tile_ptr + (hi % NW)), __ldg(tile_ptr + (lo % NW)), sh);
+            s[4 * g + 3] = x;
+            s[4 * g + 2] = x >> (KA + 1);
+            s[4 * g + 1] = x >> (2 * KA + 1);
+            s[4 * g + 0] = x >> (3 * KA + 2);
+        }
+        half2 f00 = decode_mul1_2(s[0], s[1]);
+        half2 f01 = decode_mul1_2(s[2], s[3]);
+        half2 f10 = decode_mul1_2(s[4], s[5]);
+        half2 f11 = decode_mul1_2(s[6], s[7]);
+        a0 = *reinterpret_cast<const uint32_t*>(&f00);
+        a1 = *reinterpret_cast<const uint32_t*>(&f10);
+        a2 = *reinterpret_cast<const uint32_t*>(&f01);
+        a3 = *reinterpret_cast<const uint32_t*>(&f11);
+    } else if constexpr (K_BITS == 2) {
+        constexpr int NW = 16;
+        const int i1 = lane_id >> 1;
+        const int i0 = (i1 + NW - 1) & (NW - 1);
+        const uint32_t b = fsh_u32(__ldg(tile_ptr + i1), __ldg(tile_ptr + i0), (1 - (lane_id & 1)) * 16);
+        uint32_t s[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) s[j] = b >> ((7 - j) * 2);
+        half2 f00 = decode_mul1_2(s[0], s[1]);
+        half2 f01 = decode_mul1_2(s[2], s[3]);
+        half2 f10 = decode_mul1_2(s[4], s[5]);
+        half2 f11 = decode_mul1_2(s[6], s[7]);
+        a0 = *reinterpret_cast<const uint32_t*>(&f00);
+        a1 = *reinterpret_cast<const uint32_t*>(&f10);
+        a2 = *reinterpret_cast<const uint32_t*>(&f01);
+        a3 = *reinterpret_cast<const uint32_t*>(&f11);
     } else if constexpr (K_BITS == 3 || K_BITS == 5) {
         const KbitLaneMeta<K_BITS> m(lane_id);
         dq8_mul1_kbit_reg_mma_a<K_BITS>(tile_ptr, m, a0, a1, a2, a3);
@@ -596,6 +649,17 @@ __device__ __forceinline__ wmma_hv_t mma_a_to_wmma_hv_lds_pp(
     return ld_wmma_hv(&s_w[l16][0], hi);
 }
 
+__device__ __forceinline__ void mma_a_to_wmma_hv_lds_store(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, int lane, uint32_t (*s_w)[12]
+) {
+    const int wr = lane >> 2;
+    const int wc = lane & 3;
+    s_w[wr][wc]         = a0;
+    s_w[wr + 8][wc]     = a1;
+    s_w[wr][wc + 4]     = a2;
+    s_w[wr + 8][wc + 4] = a3;
+}
+
 // Convert Ampere m16n8k16 Operand-B registers (b0,b1 holding 8 rows x 16 cols across the warp)
 // into native 16x16x16 WMMA operand layout (rows 0..7 valid, rows 8..15 zero-padded).
 __device__ __forceinline__ wmma_hv_t mma_b8_to_wmma_hv(uint32_t b0, uint32_t b1, int lane) {
@@ -806,5 +870,6 @@ __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
 }
 #endif
+
 
 } // namespace hf

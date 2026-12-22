@@ -559,12 +559,12 @@ void test_loader_validation() {
             log = e.what();
         }
         const std::string warning =
-            "[LoRA] Warning: skipped 1 non-QSA LoRA tensors "
-            "(only QSA self_attn q/k/v/o_proj adapters are applied)";
+            "[LoRA] Warning: skipped 1 unsupported LoRA tensors "
+            "(only QSA self_attn q/k/v/o_proj and mlp.shared_expert gate/up/down_proj adapters are applied)";
         check(!threw && w->lora_rank == rank && w->total_lora_bytes == expected_bytes &&
               log.find(warning) != std::string::npos &&
-              log.find("layers=10") != std::string::npos,
-              "full-model adapter applies QSA layers and logs skipped non-QSA warning");
+              log.find("qsa_layers=10") != std::string::npos,
+              "full-model adapter applies QSA layers and logs skipped unsupported warning");
     }
 
     arena.release();

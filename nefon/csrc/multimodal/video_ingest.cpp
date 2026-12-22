@@ -11,15 +11,19 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <thread>
+#if defined(_WIN32)
+#include "win_compat.hpp"
+#else
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
 
 extern char** environ;
+#endif
 
 namespace hf {
 
@@ -52,6 +56,29 @@ void append_tail(std::string& tail, const char* data, size_t n) {
 // vfork-style spawn does not duplicate the address space. It has to be the *p*
 // variant: plain posix_spawn() does not search PATH, so a bare "ffmpeg" resolves
 // against the process cwd and fails with ENOENT.
+#if defined(_WIN32)
+// Video ingest decodes frames through an external ffmpeg process. The POSIX
+// process plumbing (posix_spawnp / poll / waitpid) is not ported to Windows yet,
+// so the decoder is unavailable there; the class keeps its interface so callers
+// compile and fail at runtime with a clear error instead.
+class ExecPipe {
+public:
+    ExecPipe(const std::vector<std::string>& argv, int timeout_ms) {
+        (void)timeout_ms;
+        throw VisualSourceError("media decoder could not be started",
+                                "video ingest is not supported on the Windows build" +
+                                    (argv.empty() ? std::string() : " (" + argv[0] + ")"));
+    }
+    const std::string& name() const { return name_; }
+    size_t read(char*, size_t) {
+        throw VisualSourceError("media decoding failed", "video ingest is not supported on the Windows build");
+    }
+    std::string stderr_tail() { return {}; }
+    int close() { return -1; }
+private:
+    std::string name_ = "ffmpeg";
+};
+#else
 class ExecPipe {
 public:
     ExecPipe(const std::vector<std::string>& argv, int timeout_ms)
@@ -223,6 +250,7 @@ private:
     int err_fd_ = -1;
     std::string err_tail_;
 };
+#endif
 
 // ---------------------------------------------------------------------------
 
@@ -303,23 +331,41 @@ std::string write_temp_file(const std::string& bytes, TempFileGuard& guard) {
     std::string tmpl = (dir / "nefon_visual_XXXXXX").string();
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
+#if defined(_WIN32)
+    if (_mktemp_s(buf.data(), buf.size()) != 0)
+        throw VisualSourceError("could not buffer image/video data", "mktemp failed: " + errno_string());
+    const int fd = _open(buf.data(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
     const int fd = ::mkstemp(buf.data());
+#endif
     if (fd < 0) throw VisualSourceError("could not buffer image/video data", "mkstemp failed: " + errno_string());
     guard.path = buf.data();
     const char* p = bytes.data();
     size_t left = bytes.size();
     while (left > 0) {
+#if defined(_WIN32)
+        const int w = _write(fd, p, static_cast<unsigned>(std::min<size_t>(left, 1u << 30)));
+#else
         const ssize_t w = ::write(fd, p, left);
+#endif
         if (w < 0) {
             if (errno == EINTR) continue;
             const std::string e = errno_string();
+#if defined(_WIN32)
+            _close(fd);
+#else
             ::close(fd);
+#endif
             throw VisualSourceError("could not buffer image/video data", "write(" + guard.path + ") failed: " + e);
         }
         p += w;
         left -= static_cast<size_t>(w);
     }
+#if defined(_WIN32)
+    _close(fd);
+#else
     ::close(fd);
+#endif
     return guard.path;
 }
 

@@ -29,7 +29,7 @@ public:
     static constexpr uint32_t STATE_MAGIC   = 0x4E465354u; // "NFST"
     static constexpr uint32_t FORMAT_VER    = 1u;
     static constexpr uint32_t KV_LAYOUT_SHIFT = 1u;
-    static constexpr uint32_t KV_LAYOUT_MASK  = 0x7u; // bits [3:1] of DiskKvHeader::flags (0=int8, 1=kvarn-k4v2, 2=kvarn-k4v4)
+    static constexpr uint32_t KV_LAYOUT_MASK  = 0x3Fu; // bits [6:1] of flags: KV layout (0/1/2/3/4) + state-format tag (0x38 = STATETIER INT8)
     static constexpr int      MAX_HDR_TILES = 256;
 
     struct KvDiskMeta {

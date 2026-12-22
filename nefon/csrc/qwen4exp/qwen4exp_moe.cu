@@ -9,7 +9,11 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#if defined(_WIN32)
+#include "win_compat.hpp"
+#else
 #include <sys/mman.h>
+#endif
 
 namespace hf {
 namespace qwen4exp {
@@ -645,6 +649,12 @@ void Qwen4ExpMoePool::init(
         std::vector<std::pair<uintptr_t, uintptr_t>> async_pin_iv;
 #if defined(__HIP_PLATFORM_AMD__)
         auto check_warm_ratio = [](const std::vector<std::pair<uintptr_t, uintptr_t>>& ivs) -> double {
+#if defined(_WIN32)
+            // No mincore() on Windows: report cold so pinning is deferred to the
+            // background warm+pin path instead of blocking startup.
+            (void)ivs;
+            return 0.0;
+#else
             // Fast O(10ms) page-residency check via mincore() so we pin synchronously ONLY when already warm
             // in Linux page cache (2s), and defer to background warm+pin when cold on disk (0s startup delay!).
             constexpr size_t CHUNK = 64ULL << 20;
@@ -663,6 +673,7 @@ void Qwen4ExpMoePool::init(
                 }
             }
             return (total_pages > 0) ? (double(res_pages) / double(total_pages)) : 0.0;
+#endif
         };
         auto mark_pinned_layers = [&]() -> int {
             int pinned_layers = 0;

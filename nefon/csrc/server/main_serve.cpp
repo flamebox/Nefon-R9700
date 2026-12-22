@@ -11,6 +11,15 @@
 #include "qwen4exp_draft.hpp"
 #include "qwen4exp_engine.hpp"
 #include "qwen4exp_http_server.hpp"
+#include "muse_glimmer_chat.hpp"
+#include "muse_glimmer_dflash2.cuh"
+#include "muse_glimmer_engine.hpp"
+#include "muse_glimmer_http_server.hpp"
+#include "muse_glimmer_mtp1.cuh"
+#if defined(NEFON_HAS_DSV41)
+#include "dsv41_engine.hpp"
+#include "dsv41_http_server.hpp"
+#endif
 
 #include <csignal>
 #include <cstdio>
@@ -18,23 +27,65 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 using namespace hf;
 
-static OpenAiHttpServer* g_server = nullptr;
-static inkling2::Inkling2HttpServer* g_inkling2_server = nullptr;
-static qwen4exp::Qwen4ExpHttpServer* g_qwen4exp_server = nullptr;
+static std::atomic<OpenAiHttpServer*> g_server{nullptr};
+static std::atomic<inkling2::Inkling2HttpServer*> g_inkling2_server{nullptr};
+static std::atomic<qwen4exp::Qwen4ExpHttpServer*> g_qwen4exp_server{nullptr};
+static std::atomic<muse_glimmer::MuseGlimmerHttpServer*> g_muse_glimmer_server{nullptr};
+#if defined(NEFON_HAS_DSV41)
+static std::atomic<dsv41::Dsv41HttpServer*> g_dsv41_server{nullptr};
+#endif
 static volatile sig_atomic_t g_signal_count = 0;
+static volatile sig_atomic_t g_stop_requested = 0;
+static volatile sig_atomic_t g_last_sig = SIGINT;
 static void on_signal(int sig) {
     g_signal_count = g_signal_count + 1;
+    g_last_sig = sig;
+    g_stop_requested = 1;
     if (g_signal_count >= 2) {
         _exit(128 + sig);
     }
-    if (g_server) g_server->stop();
-    if (g_inkling2_server) g_inkling2_server->stop();
-    if (g_qwen4exp_server) g_qwen4exp_server->stop();
 }
+
+struct SignalWatcher {
+    std::atomic<bool> done{false};
+    std::thread th;
+    SignalWatcher() {
+        th = std::thread([this]() {
+            bool stopped = false;
+            std::chrono::steady_clock::time_point stop_at{};
+            while (!done.load(std::memory_order_relaxed)) {
+                if (!stopped && g_stop_requested) {
+                    stopped = true;
+                    stop_at = std::chrono::steady_clock::now();
+                    std::fprintf(stderr, "\n[nefon-serve] Shutting down (signal %d)...\n",
+                                 static_cast<int>(g_last_sig));
+                    if (auto* s = g_server.load(std::memory_order_acquire)) s->stop();
+                    if (auto* s = g_inkling2_server.load(std::memory_order_acquire)) s->stop();
+                    if (auto* s = g_qwen4exp_server.load(std::memory_order_acquire)) s->stop();
+                    if (auto* s = g_muse_glimmer_server.load(std::memory_order_acquire)) s->stop();
+#if defined(NEFON_HAS_DSV41)
+                    if (auto* s = g_dsv41_server.load(std::memory_order_acquire)) s->stop();
+#endif
+                } else if (stopped &&
+                           std::chrono::steady_clock::now() - stop_at >= std::chrono::seconds(2)) {
+                    std::fprintf(stderr, "[nefon-serve] Shutdown timeout reached; forcing exit.\n");
+                    _exit(128 + static_cast<int>(g_last_sig));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        });
+    }
+    ~SignalWatcher() {
+        done.store(true, std::memory_order_relaxed);
+        if (th.joinable()) th.join();
+    }
+};
 
 int main(int argc, char** argv) {
     ServeCliOptions opt;
@@ -53,6 +104,8 @@ int main(int argc, char** argv) {
         print_serve_usage();
         return 0;
     }
+
+    SignalWatcher sig_watcher;
     for (const auto& flag : opt.unknown_flags) {
         std::fprintf(stderr, "warning: unknown flag ignored: %s\n", flag.c_str());
     }
@@ -66,6 +119,200 @@ int main(int argc, char** argv) {
 
     try {
         const ModelArch arch = detect_model_arch(opt.model_dir);
+        if (arch == ModelArch::DeepSeekV41) {
+#if defined(NEFON_HAS_DSV41)
+            dsv41::Dsv41Engine engine;
+            dsv41::Dsv41EngineOptions dopt;
+            if (opt.scfg.max_context_override > 0) {
+                dopt.max_seq_len = opt.scfg.max_context_override;
+            }
+            if (opt.prefill_chunk > 0) {
+                dopt.prefill_chunk = opt.prefill_chunk;
+            }
+            if (opt.ecfg.max_batch_slots > 0) {
+                dopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, 4);
+            }
+            dopt.enable_dspark = (std::getenv("NEFON_NO_DSPARK") == nullptr);
+            dopt.enable_photon = (opt.prefill_profile != "default" &&
+                                  opt.prefill_profile != "exact" &&
+                                  opt.prefill_profile != "lossless");
+            if (opt.photon_compress > 0) dopt.photon_compress = opt.photon_compress;
+            if (opt.photon_threshold_explicit && opt.ecfg.photon_threshold >= 512) {
+                dopt.photon_min_tokens = opt.ecfg.photon_threshold;
+            }
+            if (opt.ecfg.photon_front_exact > 0 && opt.ecfg.photon_front_exact != 512) {
+                dopt.photon_tail_tokens = opt.ecfg.photon_front_exact;
+            }
+            dopt.prefix_cache_bytes = opt.ecfg.alloc_prefix_ring ? (opt.ecfg.prefix_ring_gib << 30) : 0;
+            if (opt.ecfg.session_resume) {
+                if (!opt.ecfg.prefix_ring_file.empty()) {
+                    dopt.session_file = opt.ecfg.prefix_ring_file;
+                } else {
+                    const char* xdg = std::getenv("XDG_CACHE_HOME");
+                    const char* home = std::getenv("HOME");
+                    if (xdg && xdg[0]) dopt.session_file = std::string(xdg) + "/nefon/dsv41_session.bin";
+                    else if (home && home[0]) dopt.session_file = std::string(home) + "/.cache/nefon/dsv41_session.bin";
+                    else dopt.session_file = "/tmp/nefon_dsv41_session.bin";
+                }
+            }
+            engine.init(opt.model_dir, dopt);
+
+            if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
+                opt.scfg.model_id = "deepseek-v4.1-flash-1214";
+            }
+            if (opt.scfg.model_dir.empty()) opt.scfg.model_dir = opt.model_dir;
+            dsv41::Dsv41HttpServer server(engine, engine.tokenizer(), opt.scfg);
+            g_dsv41_server.store(&server, std::memory_order_release);
+#if !defined(_WIN32)
+            std::signal(SIGPIPE, SIG_IGN);
+#endif
+            std::signal(SIGINT, on_signal);
+            std::signal(SIGTERM, on_signal);
+            server.run();
+            g_dsv41_server.store(nullptr, std::memory_order_release);
+            return 0;
+#else
+            std::fprintf(stderr, "Error: DeepSeek-V4.1 backend requires a CUDA build (reconfigure with -DNEFON_USE_HIP=OFF).\n");
+            return 1;
+#endif
+        }
+
+        if (arch == ModelArch::MuseGlimmer) {
+            muse_glimmer::MuseGlimmerEngine engine;
+            muse_glimmer::MuseGlimmerInitOptions mopt;
+            mopt.device_id = opt.ecfg.device_id;
+            if (opt.scfg.max_context_override > 0) {
+                mopt.max_seq_len = opt.scfg.max_context_override;
+            }
+            if (opt.prefill_chunk > 0) {
+                mopt.prefill_chunk = std::min(opt.prefill_chunk, 2048);
+            }
+            const bool is_default_profile = (opt.prefill_profile.empty() || opt.prefill_profile == "default");
+            mopt.enable_photon = (is_default_profile ||
+                                  opt.prefill_profile == "photon" ||
+                                  opt.prefill_profile == "photon-dsa" ||
+                                  opt.prefill_profile == "photon-dsa-fast" ||
+                                  opt.ecfg.load_photon);
+            mopt.enable_photon_dsa = (is_default_profile ||
+                                      opt.prefill_profile == "photon-dsa" ||
+                                      opt.prefill_profile == "photon-dsa-fast");
+            if (opt.photon_compress > 0) {
+                mopt.photon_compress = opt.photon_compress;
+            }
+            if (opt.photon_threshold_explicit && opt.ecfg.photon_threshold >= 1024) {
+                mopt.photon_min_tokens = opt.ecfg.photon_threshold;
+            }
+            if (opt.ecfg.photon_front_exact > 0 && opt.ecfg.photon_front_exact != 512) {
+                mopt.photon_head_tokens = opt.ecfg.photon_front_exact;
+            }
+            hf::kvarn::KVarNMode kv_mode = hf::kvarn::KVarNMode::OFF;
+            (void)hf::kvarn::parse_kvarn_mode(opt.ecfg.kv_cache_mode, kv_mode);
+            if (kv_mode == hf::kvarn::KVarNMode::OFF) {
+                if (const char* env_kv = std::getenv("NEFON_KVARN_MODE")) {
+                    (void)hf::kvarn::parse_kvarn_mode(env_kv, kv_mode);
+                }
+            }
+            mopt.kvarn_mode = kv_mode;
+            mopt.kv_int8 = (kv_mode != hf::kvarn::KVarNMode::OFF ||
+                            opt.ecfg.kv_cache_mode == "int8" ||
+                            std::getenv("NEFON_MUSE_KV_INT8") != nullptr);
+            if (opt.ecfg.max_batch_slots > 0) {
+                mopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, 32);
+            }
+            const char* env_df2 = std::getenv("NEFON_MUSE_DFLASH2");
+            const bool want_dflash2 = opt.enable_dflash2 && !(env_df2 && env_df2[0] == '0');
+            std::string df2_path;
+            if (want_dflash2) {
+                df2_path = opt.draft_model_path;
+                if (df2_path.empty()) {
+                    std::error_code ec;
+                    std::filesystem::path mpath(opt.model_dir);
+                    std::filesystem::path mdir = std::filesystem::is_directory(mpath, ec) ? mpath : mpath.parent_path();
+                    if (std::filesystem::is_directory(mdir, ec)) {
+                        auto find_dflash_in = [&](const std::filesystem::path& dir) -> std::string {
+                            for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                                if (!e.is_regular_file(ec)) continue;
+                                const std::string fn = e.path().filename().string();
+                                if ((fn.rfind("dflash", 0) == 0 || fn.rfind("DFlash", 0) == 0) &&
+                                    fn.size() > 5 && fn.compare(fn.size() - 5, 5, ".gguf") == 0) {
+                                    return e.path().string();
+                                }
+                            }
+                            return {};
+                        };
+                        df2_path = find_dflash_in(mdir);
+                        if (df2_path.empty() && mdir.has_parent_path()) {
+                            for (const auto& sib : std::filesystem::directory_iterator(mdir.parent_path(), ec)) {
+                                if (!sib.is_directory(ec)) continue;
+                                const std::string dn = sib.path().filename().string();
+                                if (dn.find("Muse-Glimmer") != std::string::npos || dn.find("muse-glimmer") != std::string::npos) {
+                                    df2_path = find_dflash_in(sib.path());
+                                    if (!df2_path.empty()) break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!df2_path.empty() && !std::filesystem::exists(df2_path)) {
+                    df2_path.clear();
+                }
+            }
+            if (!df2_path.empty()) {
+                mopt.reserve_vram_mib = std::max<size_t>(mopt.reserve_vram_mib, 3072);
+            }
+            mopt.prefix_ring_bytes  = opt.ecfg.alloc_prefix_ring ? (opt.ecfg.prefix_ring_gib << 30) : 0;
+            mopt.prefix_spill_dir   = opt.ecfg.prefix_spill_dir;
+            mopt.prefix_spill_bytes = opt.ecfg.prefix_spill_gib << 30;
+            mopt.lora_dir           = opt.ecfg.lora_dir;
+            mopt.lora_scale         = opt.ecfg.lora_scale;
+            engine.init(opt.model_dir, mopt);
+
+            std::string session_file;
+            if (opt.ecfg.session_resume) {
+                session_file = !opt.ecfg.prefix_ring_file.empty()
+                    ? opt.ecfg.prefix_ring_file
+                    : (std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.cache/nefon/muse_glimmer_session.bin");
+                (void)engine.load_session(session_file);
+            }
+
+            muse_glimmer::MuseGlimmerTokenizer tok;
+            if (engine.is_exl3()) {
+                tok.load_from_hf_dir(resolve_inkling2_model_path(opt.model_dir));
+            } else {
+                tok.load_from_gguf(engine.gguf());
+            }
+
+            muse_glimmer::MuseGlimmerDFlash2 dflash;
+            muse_glimmer::MuseGlimmerDFlash2* dflash_ptr = nullptr;
+            if (!df2_path.empty()) {
+                dflash.init(df2_path, engine);
+                dflash_ptr = &dflash;
+            }
+            muse_glimmer::MuseGlimmerMtp1 mtp1;
+            muse_glimmer::MuseGlimmerMtp1* mtp1_ptr = nullptr;
+            if (!opt.mtp1_model_path.empty() && dflash_ptr != nullptr) {
+                mtp1.init(opt.mtp1_model_path, engine);
+                mtp1_ptr = &mtp1;
+            }
+
+            if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
+                opt.scfg.model_id = "muse-glimmer-1.5-30b";
+            }
+            muse_glimmer::MuseGlimmerHttpServer server(engine, tok, opt.scfg, dflash_ptr, mtp1_ptr);
+            g_muse_glimmer_server.store(&server, std::memory_order_release);
+#if !defined(_WIN32)
+            std::signal(SIGPIPE, SIG_IGN);
+#endif
+            std::signal(SIGINT, on_signal);
+            std::signal(SIGTERM, on_signal);
+            server.run();
+            g_muse_glimmer_server.store(nullptr, std::memory_order_release);
+            if (!session_file.empty()) {
+                (void)engine.save_session(session_file);
+            }
+            return 0;
+        }
+
         if (arch == ModelArch::Qwen4Exp) {
             qwen4exp::Qwen4ExpDraftModel draft_model;
             qwen4exp::Qwen4ExpDraftModel* draft_ptr = nullptr;
@@ -82,7 +329,7 @@ int main(int argc, char** argv) {
                 qopt.max_seq_len = opt.scfg.max_context_override;
             }
             if (opt.prefill_chunk > 0) {
-                qopt.prefill_chunk = opt.prefill_chunk;
+                qopt.prefill_chunk = std::min(opt.prefill_chunk, 4096);
             }
             if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
                 qopt.vram_arena_mib = opt.ecfg.vram_arena_mib;
@@ -176,11 +423,14 @@ int main(int argc, char** argv) {
             qwen4exp::Qwen4ExpHttpServer server(engine, tok, opt.scfg, draft_ptr, dk,
                                                 std::move(qwen38_session_file), std::move(mmproj_path),
                                                 std::move(vision_tower));
-            g_qwen4exp_server = &server;
+            g_qwen4exp_server.store(&server, std::memory_order_release);
+#if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
+#endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
             server.run();
+            g_qwen4exp_server.store(nullptr, std::memory_order_release);
             return 0;
         }
 
@@ -228,7 +478,7 @@ int main(int argc, char** argv) {
                 iopt.max_seq_len = opt.scfg.max_context_override;
             }
             if (opt.prefill_chunk > 0) {
-                iopt.max_chunk_tokens = opt.prefill_chunk;
+                iopt.max_chunk_tokens = std::min(opt.prefill_chunk, 4096);
             }
             iopt.max_batch_slots = opt.ecfg.max_batch_slots;
             if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
@@ -356,11 +606,14 @@ int main(int argc, char** argv) {
                                       opt.prefill_profile == "photon-dsa" ||
                                       opt.prefill_profile == "photon-dsa-fast");
             inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu, std::move(session_file), ink2_photon);
-            g_inkling2_server = &server;
+            g_inkling2_server.store(&server, std::memory_order_release);
+#if !defined(_WIN32)
             std::signal(SIGPIPE, SIG_IGN);
+#endif
             std::signal(SIGINT, on_signal);
             std::signal(SIGTERM, on_signal);
             server.run();
+            g_inkling2_server.store(nullptr, std::memory_order_release);
             return 0;
         }
 
@@ -386,11 +639,14 @@ int main(int argc, char** argv) {
 
         opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
         OpenAiHttpServer server(engine, tok, opt.scfg, std::move(vision_tower));
-        g_server = &server;
+        g_server.store(&server, std::memory_order_release);
+#if !defined(_WIN32)
         std::signal(SIGPIPE, SIG_IGN);
+#endif
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
         server.run();
+        g_server.store(nullptr, std::memory_order_release);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[FATAL] %s\n", e.what());
         return 1;

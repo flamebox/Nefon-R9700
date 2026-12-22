@@ -409,6 +409,12 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
         (void)cudaFree(d_hc_stage);
     }
 
+    // 5b. Optional NanoSpec sub-vocab INT8 MTP LM-head (NEFON_MTP_NANOSPEC=1; noop when 0)
+    mtp_nanospec.destroy();
+    if (mtp.loaded && mtp_nanospec_env_enabled()) {
+        build_mtp_nanospec_head(lm_head, mtp_nanospec, stream);
+    }
+
     total_gpu_weight_bytes = arena.used() - start_off;
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
@@ -478,6 +484,10 @@ void Qwen4ModelWeights::load_peft_lora(const std::string& lora_dir,
                                        cudaStream_t stream) {
     lora_rank = 0;
     total_lora_bytes = 0;
+    for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
+        layers[l].qsa.lora = {};
+        layers[l].moe.shared_lora = {};
+    }
     if (lora_dir.empty() || user_scale == 0.0f) return;
 
     const std::string cfg_path = lora_dir + "/adapter_config.json";
@@ -494,117 +504,236 @@ void Qwen4ModelWeights::load_peft_lora(const std::string& lora_dir,
     if (rank <= 0 || rank > 128) {
         throw std::runtime_error("LoRA: unsupported rank " + std::to_string(rank) + " (expected 1..128)");
     }
-    const float eff_scale = user_scale * (use_rslora ? (alpha / std::sqrt(static_cast<float>(rank)))
-                                                     : (alpha / static_cast<float>(rank)));
+    auto compute_eff_scale = [&](float a, int r) -> float {
+        return user_scale * (use_rslora ? (a / std::sqrt(static_cast<float>(r)))
+                                        : (a / static_cast<float>(r)));
+    };
+    const float eff_scale = compute_eff_scale(alpha, rank);
+
+    auto resolve_pattern_float = [&](const char* field, const std::string& full_key,
+                                     const char* proj_name, float fallback) -> float {
+        if (!cfg.contains(field) || !cfg[field].is_object()) return fallback;
+        const auto& pat_map = cfg[field];
+        std::string mod_path = full_key;
+        const size_t pos = mod_path.rfind(".lora_");
+        if (pos != std::string::npos) mod_path.resize(pos);
+
+        size_t best_len = 0;
+        float best_val = fallback;
+        bool found = false;
+        for (auto it = pat_map.begin(); it != pat_map.end(); ++it) {
+            if (!it.value().is_number()) continue;
+            const std::string& pat = it.key();
+            bool match = (mod_path == pat) ||
+                         (mod_path.size() > pat.size() &&
+                          mod_path.compare(mod_path.size() - pat.size(), pat.size(), pat) == 0 &&
+                          mod_path[mod_path.size() - pat.size() - 1] == '.');
+            if (!match && pat == proj_name) match = true;
+            if (match && pat.size() >= best_len) {
+                best_len = pat.size();
+                best_val = it.value().get<float>();
+                found = true;
+            }
+        }
+        return found ? best_val : fallback;
+    };
+
+    auto resolve_alpha = [&](const std::string& full_key, const char* proj_name) -> float {
+        return resolve_pattern_float("alpha_pattern", full_key, proj_name, alpha);
+    };
+    auto resolve_rank = [&](const std::string& full_key, const char* proj_name) -> int {
+        const float rf = resolve_pattern_float("rank_pattern", full_key, proj_name, static_cast<float>(rank));
+        const int r = static_cast<int>(std::lround(rf));
+        if (r <= 0 || r > 128) {
+            throw std::runtime_error("LoRA: unsupported pattern rank " + std::to_string(r) +
+                                     " for " + full_key + " (expected 1..128)");
+        }
+        return r;
+    };
 
     std::unordered_set<std::string> consumed_lora_keys;
     SafetensorsLoader loader;
     loader.open_directory(lora_dir);
 
-    auto find_key = [&](int layer_idx, const char* proj, const char* ab) -> std::string {
+    auto find_key = [&](int layer_idx, const char* submod, const char* proj, const char* ab) -> std::string {
         const std::string ls = std::to_string(layer_idx);
-        const std::string tail = ".layers." + ls + ".self_attn." + proj + ".lora_" + ab + ".weight";
+        const std::string rel = "layers." + ls + "." + submod + "." + proj + ".lora_" + ab + ".weight";
         static const char* kPrefixes[] = {
-            "base_model.model.model.language_model",
-            "base_model.model.model",
-            "model.language_model",
-            "model",
+            "base_model.model.model.language_model.",
+            "base_model.model.model.",
+            "base_model.model.",
+            "model.language_model.",
+            "model.",
+            "",
         };
         for (const char* p : kPrefixes) {
-            std::string cand = std::string(p) + tail;
+            std::string cand = std::string(p) + rel;
             if (loader.has_tensor(cand)) return cand;
         }
         return {};
     };
 
     const size_t start_off = arena.used();
-    int loaded_layers = 0;
+    int loaded_qsa_layers = 0;
+    int loaded_shared_layers = 0;
     std::vector<half> h_suh(ModelConfig::QSA_O_IN_DIM);
 
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
-        if (!layers[l].is_qsa) continue;
-        const std::string k_qA = find_key(l, "q_proj", "A");
-        const std::string k_qB = find_key(l, "q_proj", "B");
-        const std::string k_kA = find_key(l, "k_proj", "A");
-        const std::string k_kB = find_key(l, "k_proj", "B");
-        const std::string k_vA = find_key(l, "v_proj", "A");
-        const std::string k_vB = find_key(l, "v_proj", "B");
-        const std::string k_oA = find_key(l, "o_proj", "A");
-        const std::string k_oB = find_key(l, "o_proj", "B");
-        if (k_qA.empty() && k_kA.empty() && k_vA.empty() && k_oA.empty()) continue;
-        if (k_qA.empty() || k_qB.empty() || k_kA.empty() || k_kB.empty() ||
-            k_vA.empty() || k_vB.empty() || k_oA.empty() || k_oB.empty()) {
-            throw std::runtime_error("LoRA: partial QSA layer " + std::to_string(l) + " (expected q/k/v/o)");
+        // 1. QSA self_attn LoRA (q_proj, k_proj, v_proj, o_proj) on QSA layers
+        if (layers[l].is_qsa) {
+            const std::string k_qA = find_key(l, "self_attn", "q_proj", "A");
+            const std::string k_qB = find_key(l, "self_attn", "q_proj", "B");
+            const std::string k_kA = find_key(l, "self_attn", "k_proj", "A");
+            const std::string k_kB = find_key(l, "self_attn", "k_proj", "B");
+            const std::string k_vA = find_key(l, "self_attn", "v_proj", "A");
+            const std::string k_vB = find_key(l, "self_attn", "v_proj", "B");
+            const std::string k_oA = find_key(l, "self_attn", "o_proj", "A");
+            const std::string k_oB = find_key(l, "self_attn", "o_proj", "B");
+            if (!k_qA.empty() || !k_qB.empty() || !k_kA.empty() || !k_kB.empty() ||
+                !k_vA.empty() || !k_vB.empty() || !k_oA.empty() || !k_oB.empty()) {
+                if (k_qA.empty() || k_qB.empty() || k_kA.empty() || k_kB.empty() ||
+                    k_vA.empty() || k_vB.empty() || k_oA.empty() || k_oB.empty()) {
+                    throw std::runtime_error("LoRA: partial QSA layer " + std::to_string(l) + " (expected q/k/v/o)");
+                }
+
+                const int r_q = resolve_rank(k_qA, "q_proj");
+                const int r_k = resolve_rank(k_kA, "k_proj");
+                const int r_v = resolve_rank(k_vA, "v_proj");
+                const int r_o = resolve_rank(k_oA, "o_proj");
+                if (r_q != r_k || r_q != r_v || r_q != r_o) {
+                    throw std::runtime_error("LoRA: mismatched QSA projection ranks on layer " + std::to_string(l));
+                }
+
+                auto qA = read_tensor_f32(loader, k_qA, r_q, ModelConfig::HIDDEN_SIZE);
+                auto kA = read_tensor_f32(loader, k_kA, r_q, ModelConfig::HIDDEN_SIZE);
+                auto vA = read_tensor_f32(loader, k_vA, r_q, ModelConfig::HIDDEN_SIZE);
+                auto qB = read_tensor_f32(loader, k_qB, ModelConfig::QSA_Q_OUT_DIM, r_q);
+                auto kB = read_tensor_f32(loader, k_kB, ModelConfig::QSA_KV_OUT_DIM, r_q);
+                auto vB = read_tensor_f32(loader, k_vB, ModelConfig::QSA_KV_OUT_DIM, r_q);
+                auto oA = read_tensor_f32(loader, k_oA, r_q, ModelConfig::QSA_O_IN_DIM);
+                auto oB = read_tensor_f32(loader, k_oB, ModelConfig::HIDDEN_SIZE, r_q);
+
+                consumed_lora_keys.insert({k_qA, k_qB, k_kA, k_kB, k_vA, k_vB, k_oA, k_oB});
+                // Pack fused [3*r_q, 2048] QKV LoRA-A matrix
+                std::vector<float> qkvA;
+                qkvA.reserve(qA.size() + kA.size() + vA.size());
+                qkvA.insert(qkvA.end(), qA.begin(), qA.end());
+                qkvA.insert(qkvA.end(), kA.begin(), kA.end());
+                qkvA.insert(qkvA.end(), vA.begin(), vA.end());
+
+                // Pre-rotate o_proj LoRA-A by WHT128(oA / o_proj.suh) once for zero-overhead prerotated decode path.
+                auto& qsa = layers[l].qsa;
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_suh.data(), qsa.o_proj.suh,
+                                              h_suh.size() * sizeof(half), cudaMemcpyDeviceToHost, stream));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<float> oA_prerot(oA.size());
+                for (int r = 0; r < r_q; ++r) {
+                    const float* src_row = oA.data() + static_cast<size_t>(r) * ModelConfig::QSA_O_IN_DIM;
+                    float* dst_row       = oA_prerot.data() + static_cast<size_t>(r) * ModelConfig::QSA_O_IN_DIM;
+                    for (int c = 0; c < ModelConfig::QSA_O_IN_DIM; ++c) {
+                        const float s = __half2float(h_suh[c]);
+                        dst_row[c] = (std::fabs(s) > 1e-8f) ? (src_row[c] / s) : 0.0f;
+                    }
+                    for (int b = 0; b < ModelConfig::QSA_O_IN_DIM; b += 128) {
+                        wht128_cpu_inplace(dst_row + b);
+                    }
+                }
+
+                const float eff_q = compute_eff_scale(resolve_alpha(k_qB, "q_proj"), r_q);
+                const float eff_k = compute_eff_scale(resolve_alpha(k_kB, "k_proj"), r_q);
+                const float eff_v = compute_eff_scale(resolve_alpha(k_vB, "v_proj"), r_q);
+                const float eff_o = compute_eff_scale(resolve_alpha(k_oB, "o_proj"), r_q);
+
+                auto& lw = qsa.lora;
+                lw.rank       = r_q;
+                lw.qkv_A      = upload_f32_as_f16(arena, qkvA, 1.0f, "lora.qkv_A", stream);
+                lw.q_B        = upload_f32_as_f16(arena, qB, eff_q, "lora.q_B", stream);
+                lw.k_B        = upload_f32_as_f16(arena, kB, eff_k, "lora.k_B", stream);
+                lw.v_B        = upload_f32_as_f16(arena, vB, eff_v, "lora.v_B", stream);
+                lw.o_A        = upload_f32_as_f16(arena, oA, 1.0f, "lora.o_A", stream);
+                lw.o_A_prerot = upload_f32_as_f16(arena, oA_prerot, 1.0f, "lora.o_A_prerot", stream);
+                lw.o_B        = upload_f32_as_f16(arena, oB, eff_o, "lora.o_B", stream);
+                ++loaded_qsa_layers;
+            }
         }
 
-        auto qA = read_tensor_f32(loader, k_qA, rank, ModelConfig::HIDDEN_SIZE);
-        auto kA = read_tensor_f32(loader, k_kA, rank, ModelConfig::HIDDEN_SIZE);
-        auto vA = read_tensor_f32(loader, k_vA, rank, ModelConfig::HIDDEN_SIZE);
-        auto qB = read_tensor_f32(loader, k_qB, ModelConfig::QSA_Q_OUT_DIM, rank);
-        auto kB = read_tensor_f32(loader, k_kB, ModelConfig::QSA_KV_OUT_DIM, rank);
-        auto vB = read_tensor_f32(loader, k_vB, ModelConfig::QSA_KV_OUT_DIM, rank);
-        auto oA = read_tensor_f32(loader, k_oA, rank, ModelConfig::QSA_O_IN_DIM);
-        auto oB = read_tensor_f32(loader, k_oB, ModelConfig::HIDDEN_SIZE, rank);
+        // 2. MoE shared_expert LoRA (gate_proj, up_proj, down_proj) across all 40 layers
+        {
+            const std::string k_gA = find_key(l, "mlp.shared_expert", "gate_proj", "A");
+            const std::string k_gB = find_key(l, "mlp.shared_expert", "gate_proj", "B");
+            const std::string k_uA = find_key(l, "mlp.shared_expert", "up_proj", "A");
+            const std::string k_uB = find_key(l, "mlp.shared_expert", "up_proj", "B");
+            const std::string k_dA = find_key(l, "mlp.shared_expert", "down_proj", "A");
+            const std::string k_dB = find_key(l, "mlp.shared_expert", "down_proj", "B");
+            if (!k_gA.empty() || !k_gB.empty() || !k_uA.empty() ||
+                !k_uB.empty() || !k_dA.empty() || !k_dB.empty()) {
+                if (k_gA.empty() || k_gB.empty() || k_uA.empty() ||
+                    k_uB.empty() || k_dA.empty() || k_dB.empty()) {
+                    throw std::runtime_error("LoRA: partial shared_expert layer " + std::to_string(l) +
+                                             " (expected gate_proj/up_proj/down_proj)");
+                }
 
-        consumed_lora_keys.insert({k_qA, k_qB, k_kA, k_kB, k_vA, k_vB, k_oA, k_oB});
-        // Pack fused [3*rank, 2048] QKV LoRA-A matrix
-        std::vector<float> qkvA;
-        qkvA.reserve(qA.size() + kA.size() + vA.size());
-        qkvA.insert(qkvA.end(), qA.begin(), qA.end());
-        qkvA.insert(qkvA.end(), kA.begin(), kA.end());
-        qkvA.insert(qkvA.end(), vA.begin(), vA.end());
+                const int r_g = resolve_rank(k_gA, "gate_proj");
+                const int r_u = resolve_rank(k_uA, "up_proj");
+                const int r_d = resolve_rank(k_dA, "down_proj");
+                if (r_g != r_u || r_g != r_d) {
+                    throw std::runtime_error("LoRA: mismatched shared_expert projection ranks on layer " +
+                                             std::to_string(l));
+                }
 
-        // Pre-rotate o_proj LoRA-A by WHT128(oA / o_proj.suh) once for zero-overhead prerotated decode path.
-        auto& qsa = layers[l].qsa;
-        HF_CUDA_CHECK(cudaMemcpyAsync(h_suh.data(), qsa.o_proj.suh,
-                                      h_suh.size() * sizeof(half), cudaMemcpyDeviceToHost, stream));
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
-        std::vector<float> oA_prerot(oA.size());
-        for (int r = 0; r < rank; ++r) {
-            const float* src_row = oA.data() + static_cast<size_t>(r) * ModelConfig::QSA_O_IN_DIM;
-            float* dst_row       = oA_prerot.data() + static_cast<size_t>(r) * ModelConfig::QSA_O_IN_DIM;
-            for (int c = 0; c < ModelConfig::QSA_O_IN_DIM; ++c) {
-                const float s = __half2float(h_suh[c]);
-                dst_row[c] = (std::fabs(s) > 1e-8f) ? (src_row[c] / s) : 0.0f;
-            }
-            for (int b = 0; b < ModelConfig::QSA_O_IN_DIM; b += 128) {
-                wht128_cpu_inplace(dst_row + b);
+                auto gA = read_tensor_f32(loader, k_gA, r_g, ModelConfig::HIDDEN_SIZE);
+                auto uA = read_tensor_f32(loader, k_uA, r_g, ModelConfig::HIDDEN_SIZE);
+                auto gB = read_tensor_f32(loader, k_gB, ModelConfig::SHARED_INTERMEDIATE, r_g);
+                auto uB = read_tensor_f32(loader, k_uB, ModelConfig::SHARED_INTERMEDIATE, r_g);
+                auto dA = read_tensor_f32(loader, k_dA, r_g, ModelConfig::SHARED_INTERMEDIATE);
+                auto dB = read_tensor_f32(loader, k_dB, ModelConfig::HIDDEN_SIZE, r_g);
+
+                consumed_lora_keys.insert({k_gA, k_gB, k_uA, k_uB, k_dA, k_dB});
+
+                // Pack fused [2*r_g, 2048] Gate+Up LoRA-A matrix ([0..r)=gate_A, [r..2r)=up_A)
+                std::vector<float> guA;
+                guA.reserve(gA.size() + uA.size());
+                guA.insert(guA.end(), gA.begin(), gA.end());
+                guA.insert(guA.end(), uA.begin(), uA.end());
+
+                const float eff_g = compute_eff_scale(resolve_alpha(k_gB, "gate_proj"), r_g);
+                const float eff_u = compute_eff_scale(resolve_alpha(k_uB, "up_proj"), r_g);
+                const float eff_d = compute_eff_scale(resolve_alpha(k_dB, "down_proj"), r_g);
+
+                auto& slw = layers[l].moe.shared_lora;
+                slw.rank   = r_g;
+                slw.gu_A   = upload_f32_as_f16(arena, guA, 1.0f,  "lora.sh_gu_A",   stream);
+                slw.gate_B = upload_f32_as_f16(arena, gB,  eff_g, "lora.sh_gate_B", stream);
+                slw.up_B   = upload_f32_as_f16(arena, uB,  eff_u, "lora.sh_up_B",   stream);
+                slw.down_A = upload_f32_as_f16(arena, dA,  1.0f,  "lora.sh_down_A", stream);
+                slw.down_B = upload_f32_as_f16(arena, dB,  eff_d, "lora.sh_down_B", stream);
+                ++loaded_shared_layers;
             }
         }
-
-        auto& lw = qsa.lora;
-        lw.rank       = rank;
-        lw.qkv_A      = upload_f32_as_f16(arena, qkvA, 1.0f, "lora.qkv_A", stream);
-        lw.q_B        = upload_f32_as_f16(arena, qB, eff_scale, "lora.q_B", stream);
-        lw.k_B        = upload_f32_as_f16(arena, kB, eff_scale, "lora.k_B", stream);
-        lw.v_B        = upload_f32_as_f16(arena, vB, eff_scale, "lora.v_B", stream);
-        lw.o_A        = upload_f32_as_f16(arena, oA, 1.0f, "lora.o_A", stream);
-        lw.o_A_prerot = upload_f32_as_f16(arena, oA_prerot, 1.0f, "lora.o_A_prerot", stream);
-        lw.o_B        = upload_f32_as_f16(arena, oB, eff_scale, "lora.o_B", stream);
-        ++loaded_layers;
     }
-    int skipped_non_qsa = 0;
+
+    int skipped_unsupported = 0;
     for (const auto& entry : loader.tensors()) {
         const std::string& name = entry.first;
         if (consumed_lora_keys.find(name) != consumed_lora_keys.end()) continue;
         if (name.find("lora_A") != std::string::npos || name.find("lora_B") != std::string::npos) {
-            ++skipped_non_qsa;
+            ++skipped_unsupported;
         }
     }
-    if (skipped_non_qsa > 0) {
+    if (skipped_unsupported > 0) {
         std::fprintf(stderr,
-                     "[LoRA] Warning: skipped %d non-QSA LoRA tensors (only QSA self_attn q/k/v/o_proj adapters are applied)\n",
-                     skipped_non_qsa);
+                     "[LoRA] Warning: skipped %d unsupported LoRA tensors (only QSA self_attn q/k/v/o_proj and mlp.shared_expert gate/up/down_proj adapters are applied)\n",
+                     skipped_unsupported);
     }
 
-    if (loaded_layers == 0) {
-        throw std::runtime_error("LoRA: no QSA adapter layers found in " + lora_dir);
+    if (loaded_qsa_layers == 0 && loaded_shared_layers == 0) {
+        throw std::runtime_error("LoRA: no QSA or shared_expert adapter layers found in " + lora_dir);
     }
     lora_rank = rank;
     total_lora_bytes = arena.used() - start_off;
     std::fprintf(stderr,
-                 "[LoRA] Loaded PEFT QSA adapter from %s: layers=%d rank=%d alpha=%.1f eff_scale=%.3f (%.2f MiB VRAM)\n",
-                 lora_dir.c_str(), loaded_layers, rank, alpha, eff_scale,
+                 "[LoRA] Loaded PEFT adapter from %s: qsa_layers=%d shared_layers=%d rank=%d alpha=%.1f eff_scale=%.3f (%.2f MiB VRAM)\n",
+                 lora_dir.c_str(), loaded_qsa_layers, loaded_shared_layers, rank, alpha, eff_scale,
                  double(total_lora_bytes) / (1024.0 * 1024.0));
 }
 

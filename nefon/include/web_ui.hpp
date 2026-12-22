@@ -1332,7 +1332,7 @@ async function sendMessage(){
         continue; // run next assistant turn with tool results
       }
 
-      if(textAcc) historyMsgs.push({role:'assistant', content:textAcc});
+      if(textAcc || thinkAcc) historyMsgs.push({role:'assistant', content:textAcc || ''});
       break;
     }
   } catch(e){

@@ -69,6 +69,23 @@ void launch_ggml_gemv_f32(
     bool add_to_y = false,
     float scale = 1.0f);
 
+// Fused M=1 pair GEMV sharing x_f32[K]: y0[N] = W0 @ x, y1[N] = W1 @ x.
+void launch_ggml_gemv_pair_f32(
+    uint32_t type0, const void* W0_dev,
+    uint32_t type1, const void* W1_dev,
+    const float* x_f32,
+    float* y0_f32, float* y1_f32,
+    int N, int K,
+    cudaStream_t stream);
+
+// Fused M=1 Q4_K Gate+Up+SiLU GEMV: out[N] = silu(W_gate @ x) * (W_up @ x).
+// Returns true if fused path executed, false if caller should fall back.
+bool launch_ggml_q4k_gate_up_silu_f32(
+    const void* W_gate_dev, const void* W_up_dev,
+    const float* x_f32, float* out_f32,
+    int N, int K,
+    cudaStream_t stream);
+
 // Fused M=1 GEMV + Greedy Argmax (for LM head when full logits are not needed):
 // Computes argmax_n (W_quant[n, K] @ x_f32[K]) into d_argmax_out[0] without writing/reading full logits.
 // d_scratch must have at least ((N + 15) / 16) * 2 floats (e.g. reuse d_logits_).
@@ -121,6 +138,64 @@ void launch_ggml_linear_tiled_m(
     cudaStream_t stream);
 
 void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t stream);
+
+// Same as launch_ggml_linear, but takes pre-converted X_bf16 [M, K] directly (zero f32_to_bf16 kernel).
+void launch_ggml_linear_bf16_in(
+    uint32_t type,
+    const void* W_dev,
+    const __nv_bfloat16* x_bf16,
+    float* y_f32,
+    int M, int N, int K,
+    __nv_bfloat16* w_bf16_scratch,
+    size_t w_bf16_scratch_elems,
+    __nv_bfloat16* y_bf16_scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream);
+
+// Fused pair GEMM sharing X_bf16 [M, K]:
+//   y0_f32[M, N] = X_bf16 @ W0[N, K]^T, y1_f32[M, N] = X_bf16 @ W1[N, K]^T.
+// Falls back to two launch_ggml_linear_bf16_in calls when types differ or WMMA pair path is unavailable.
+void launch_ggml_linear_pair_bf16_in(
+    uint32_t type0,
+    const void* W0_dev,
+    uint32_t type1,
+    const void* W1_dev,
+    const __nv_bfloat16* x_bf16,
+    float* y0_f32,
+    float* y1_f32,
+    int M, int N, int K,
+    __nv_bfloat16* w_bf16_scratch,
+    size_t w_bf16_scratch_elems,
+    __nv_bfloat16* y_bf16_scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream);
+
+// Fused Q4_K Gate+Up+SiLU WMMA GEMM: out_bf16[M, N] = silu(X_bf16 @ W_gate^T) * (X_bf16 @ W_up^T)
+// Returns true if fused WMMA path executed, false if caller should fall back.
+bool launch_ggml_q4k_gate_up_silu_wmma_bf16(
+    const void* W_gate,
+    const void* W_up,
+    const __nv_bfloat16* x_bf16,
+    __nv_bfloat16* out_bf16,
+    int M, int N, int K,
+    cudaStream_t stream);
+
+// Pre-quantized Q8_32 W4A8 BM<=16 launchers (gfx1100; returns false on unsupported shapes/backends).
+bool launch_ggml_q4k_linear_q8_in(
+    const void* W_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y_f32, int M, int N, int K, cudaStream_t stream);
+
+bool launch_ggml_q4k_pair_q8_in(
+    const void* W0_dev, const void* W1_dev,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    float* y0_f32, float* y1_f32, int M, int N, int K, cudaStream_t stream);
+
+bool launch_ggml_q4k_gate_up_silu_q8_in(
+    const void* W_gate, const void* W_up,
+    const int8_t* x_i8, const float* x_scale, const float* x_sum,
+    int8_t* out_i8, float* out_scale, float* out_sum,
+    int M, int N, int K, cudaStream_t stream);
 
 // Embed lookup for M tokens from quantized token_embd.weight [vocab, H] -> out_f32 [M, H]
 void launch_ggml_embed_lookup(

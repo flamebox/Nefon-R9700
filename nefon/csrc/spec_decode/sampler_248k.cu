@@ -1213,7 +1213,8 @@ void launch_speculative_verify_248k(
     constexpr int V = ModelConfig::VOCAB_SIZE;
     constexpr int NB = 128;
     const int B = K + 1;
-    ScratchBumpAllocator sb(d_scratch, 16ULL << 20);
+    // B <= MAX_VERIFY_TOK (16) needs ~17.4 MiB (q_exp[V] + fb_probs[B*V] + sparse buffers); 16 MiB overflows at K=15 (GaaD-lite).
+    ScratchBumpAllocator sb(d_scratch, 32ULL << 20);
 
     if (params.temperature <= 1e-5f) {
         auto* bvals  = sb.alloc_typed<float>(static_cast<size_t>(B) * NB);

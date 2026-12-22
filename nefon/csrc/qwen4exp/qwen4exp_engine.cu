@@ -10,7 +10,11 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#if defined(_WIN32)
+#include "win_compat.hpp"
+#else
 #include <sys/mman.h>
+#endif
 #include <unordered_map>
 #include <unordered_set>
 

@@ -459,8 +459,11 @@ void ple_key_val_proj_decode_kernel(
     #pragma unroll
     for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
 
-    // 32 lanes x 8 halfs = 256 elements/iter -> 8 iterations over K=2048, exact FP32 FMA + 0 stack spill!
-    #pragma unroll
+    // 32 lanes x 8 halfs = 256 elements/iter -> 8 iterations over K=2048, exact FP32 FMA.
+    // Unroll only 2 of the 8 K steps: with all 8 unrolled the scheduler keeps every
+    // token's emb load in flight and M_FIXED=8 needs 256 VGPRs + 45 spills (184 B
+    // private). Unroll 2 keeps the 8-token weight-load reuse at <=95 VGPRs, 0 spills.
+    #pragma unroll 2
     for (int base = 0; base < K; base += 256) {
         const int col = base + lane * 8;
         const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + col));
@@ -487,6 +490,41 @@ void ple_key_val_proj_decode_kernel(
         if (lane == 0) {
             if (is_val) val_out[static_cast<size_t>(m) * ModelConfig::HIDDEN_SIZE + local_row] = v;
             else        key_out[static_cast<size_t>(m) * NK + local_row] = v;
+        }
+    }
+}
+
+// Fused key/value projection over M tokens (one warp per output row, 8 warps/CTA).
+// One helper for both the PLE forward path and the parity test hook, so the test
+// exercises exactly the production dispatch.
+static void launch_ple_key_val_proj_decode(
+    const half* emb_f16,      // [M, PLE_EMBED_DIM]
+    const half* key_proj,     // [HC_FLAT_DIM, PLE_EMBED_DIM]
+    const half* value_proj,   // [HIDDEN_SIZE, PLE_EMBED_DIM]
+    float* key_out,          // [M, HC_FLAT_DIM]
+    float* val_out,          // [M, HIDDEN_SIZE]
+    int M,
+    cudaStream_t stream
+) {
+    const int total_rows = ModelConfig::HC_FLAT_DIM + ModelConfig::HIDDEN_SIZE; // 10,240
+    for (int off = 0; off < M; off += 8) {
+        const int mb = std::min(8, M - off);
+        auto dispatch_ple = [&]<int MF>() {
+            ple_key_val_proj_decode_kernel<MF><<<total_rows / 8, 256, 0, stream>>>(
+                emb_f16 + static_cast<size_t>(off) * ModelConfig::PLE_EMBED_DIM,
+                key_proj, value_proj,
+                key_out + static_cast<size_t>(off) * ModelConfig::HC_FLAT_DIM,
+                val_out + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE);
+        };
+        switch (mb) {
+            case 1: dispatch_ple.template operator()<1>(); break;
+            case 2: dispatch_ple.template operator()<2>(); break;
+            case 3: dispatch_ple.template operator()<3>(); break;
+            case 4: dispatch_ple.template operator()<4>(); break;
+            case 5: dispatch_ple.template operator()<5>(); break;
+            case 6: dispatch_ple.template operator()<6>(); break;
+            case 7: dispatch_ple.template operator()<7>(); break;
+            default: dispatch_ple.template operator()<8>(); break;
         }
     }
 }
@@ -529,27 +567,7 @@ void launch_ple_engram_forward(
     // 3. Norm key/query -> per-stream dot -> signed_sqrt gate -> gated value -> conv norm
     dim3 grid_mh(M, ModelConfig::HC_MULT);
     if (M <= DualSlotRecurrentState::MAX_VERIFY_TOK) {
-        const int total_rows = ModelConfig::HC_FLAT_DIM + ModelConfig::HIDDEN_SIZE; // 10,240
-        for (int off = 0; off < M; off += 8) {
-            const int mb = std::min(8, M - off);
-            auto dispatch_ple = [&]<int MF>() {
-                ple_key_val_proj_decode_kernel<MF><<<total_rows / 8, 256, 0, stream>>>(
-                    emb_f16 + static_cast<size_t>(off) * ModelConfig::PLE_EMBED_DIM,
-                    ple.key_proj, ple.value_proj,
-                    key_f32 + static_cast<size_t>(off) * ModelConfig::HC_FLAT_DIM,
-                    val_f32 + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE);
-            };
-            switch (mb) {
-                case 1: dispatch_ple.template operator()<1>(); break;
-                case 2: dispatch_ple.template operator()<2>(); break;
-                case 3: dispatch_ple.template operator()<3>(); break;
-                case 4: dispatch_ple.template operator()<4>(); break;
-                case 5: dispatch_ple.template operator()<5>(); break;
-                case 6: dispatch_ple.template operator()<6>(); break;
-                case 7: dispatch_ple.template operator()<7>(); break;
-                default: dispatch_ple.template operator()<8>(); break;
-            }
-        }
+        launch_ple_key_val_proj_decode(emb_f16, ple.key_proj, ple.value_proj, key_f32, val_f32, M, stream);
         ple_norm_dot_gate_kernel<float><<<grid_mh, 256, 0, stream>>>(
             key_f32, streams_f32, ple.norm_key_p1, ple.norm_query_p1, gate_alpha, M);
         ple_gate_and_conv_norm_kernel<float><<<grid_mh, 256, 0, stream>>>(
@@ -634,6 +652,20 @@ void launch_ple_engram_forward(
     }
 
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+// Test-only entry point (nefon/tests/test_ple_decode_parity.cu): runs the exact
+// fused PLE key/value projection dispatch used by launch_ple_engram_forward.
+void test_launch_ple_key_val_proj_decode(
+    const half* emb_f16,      // [M, PLE_EMBED_DIM]
+    const half* key_proj,     // [HC_FLAT_DIM, PLE_EMBED_DIM]
+    const half* value_proj,   // [HIDDEN_SIZE, PLE_EMBED_DIM]
+    float* key_out,          // [M, HC_FLAT_DIM]
+    float* val_out,          // [M, HIDDEN_SIZE]
+    int M,
+    cudaStream_t stream
+) {
+    launch_ple_key_val_proj_decode(emb_f16, key_proj, value_proj, key_out, val_out, M, stream);
 }
 
 } // namespace hf

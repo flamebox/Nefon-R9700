@@ -5,6 +5,7 @@
 #include "web_tools.hpp"
 #include "session_policy.hpp"
 #include "serve_cli.hpp"
+#include "ngram_draft_matcher.hpp"
 #include "video_ingest.hpp"
 #include "json.hpp"
 
@@ -715,10 +716,10 @@ void test_multimodal_cli_and_anthropic_blocks() {
     {
         const char* argv[] = {"nefon-serve", "--model", "/tmp/m"};
         auto opt = parse_serve_cli(3, argv);
-        check(opt.scfg.vision_enabled && opt.scfg.vision_max_attachments == 16 &&
+        check(opt.scfg.vision_enabled && opt.scfg.vision_max_attachments == 64 &&
                   !opt.scfg.vision_allow_http && !opt.scfg.vision_allow_local_files &&
                   opt.scfg.cap_max_tokens == 32768,
-              "CLI multimodal defaults: vision on, 16 attachments, no http, no local files");
+              "CLI multimodal defaults: vision on, 64 attachments, no http, no local files");
         const char* argv2[] = {"nefon-serve", "--model", "/tmp/m", "--no-vision",
                                "--vision-max-attachments", "3", "--vision-allow-http",
                                "--vision-allow-local-files", "--cap-max-tokens", "777"};
@@ -795,6 +796,67 @@ void test_mmap_memory_cli() {
         threw = true;
     }
     check(threw, "CLI rejects combining --prefix-ring-file and --prefix-spill-dir");
+}
+
+void test_min_vram_opt_in_cli() {
+    // 1. Default invocation MUST keep min_vram / tier2 / t2_idx_int8 OFF (strictly opt-in!)
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m"};
+        auto opt = parse_serve_cli(3, argv);
+        check(!opt.ecfg.min_vram && !opt.ecfg.alloc_tier2_cold_kv && !opt.ecfg.t2_idx_int8 &&
+                  opt.ecfg.vram_arena_mib == 24256 && opt.ecfg.tier2_max_tokens == 0 &&
+                  opt.ecfg.vram_kv_cap_override == 0 && opt.ecfg.t2_cache_blks == -1,
+              "default CLI leaves minimal-VRAM 500K mode strictly disabled");
+    }
+
+    // 2. Single --min-vram flag activates the optimized 500K preset
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--min-vram"};
+        auto opt = parse_serve_cli(4, argv);
+        check(opt.ecfg.min_vram && opt.ecfg.alloc_tier2_cold_kv && opt.ecfg.t2_idx_int8 &&
+                  opt.ecfg.tier2_max_tokens == 512000 && opt.ecfg.vram_kv_cap_override == 2048 &&
+                  opt.ecfg.t2_cache_blks == 12288,
+              "--min-vram activates opt-in 500K minimal-VRAM preset");
+    }
+
+    // 3. Explicit per-knob overrides beat --min-vram preset defaults
+    {
+        const char* argv[] = {
+            "nefon-serve", "--model", "/tmp/m", "--min-vram",
+            "--t2-idx-fp16", "--t2-cache-blks", "4096", "--tier2-max-tokens", "600000", "--vram-kv-cap", "4096"
+        };
+        auto opt = parse_serve_cli(11, argv);
+        check(opt.ecfg.min_vram && opt.ecfg.alloc_tier2_cold_kv && !opt.ecfg.t2_idx_int8 &&
+                  opt.ecfg.t2_cache_blks == 4096 && opt.ecfg.tier2_max_tokens == 600000 &&
+                  opt.ecfg.vram_kv_cap_override == 4096,
+              "--min-vram respects explicit user overrides (--t2-idx-fp16, --t2-cache-blks, etc.)");
+    }
+
+    // 4. --ssd-kv-dir / --ssd-kv-gib (3-tier research names) alias upstream's L3 spillover flags
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--ssd-kv-dir", "/tmp/ssd", "--ssd-kv-gib", "32"};
+        auto opt = parse_serve_cli(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
+        check(opt.ecfg.prefix_spill_dir == "/tmp/ssd" && opt.ecfg.prefix_spill_gib == 32 && opt.unknown_flags.empty(),
+              "CLI --ssd-kv-dir/--ssd-kv-gib alias --prefix-spill-dir/--prefix-spill-gib");
+    }
+
+    // 5. --vram-arena-mib keeps BOTH opt.vram_arena_explicit and opt.ecfg.vram_arena_explicit in sync
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--vram-arena-mib", "20480"};
+        auto opt = parse_serve_cli(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
+        check(opt.ecfg.vram_arena_mib == 20480 && opt.ecfg.vram_arena_explicit && opt.vram_arena_explicit,
+              "--vram-arena-mib sets both opt.vram_arena_explicit and opt.ecfg.vram_arena_explicit");
+    }
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--vram-arena-mib", "0"};
+        bool threw = false;
+        try {
+            (void)parse_serve_cli(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "--vram-arena-mib rejects 0");
+    }
 }
 
 void test_web_ui_telemetry() {
@@ -972,8 +1034,34 @@ int main() {
     test_adaptive_spec_controller();
     test_photon_dsa_and_prefill_cli();
     test_multimodal_cli_and_anthropic_blocks();
+    test_min_vram_opt_in_cli();
     test_web_ui_telemetry();
     test_lora_cli();
+    {
+        const char* av1[] = {"nefon-serve", "--model", "m"};
+        auto o1 = parse_serve_cli(3, const_cast<char**>(av1));
+        check(o1.enable_dflash2 == true, "CLI enable_dflash2 defaults to true");
+        const char* av2[] = {"nefon-serve", "--model", "m", "--no-dflash2", "--mtp1-model", "/tmp/mtp1.gguf"};
+        auto o2 = parse_serve_cli(6, const_cast<char**>(av2));
+        check(o2.enable_dflash2 == false && o2.mtp1_model_path == "/tmp/mtp1.gguf",
+              "CLI --no-dflash2 and --mtp1-model parsed cleanly");
+    }
+    {
+        NgramDraftMatcher m;
+        std::vector<int64_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 999, 10, 20, 30};
+        m.seed_prompt(prompt.data(), prompt.size());
+        int64_t blk[8] = {};
+        check(m.try_match_fastpath(40, 8, blk, 8), "NgramDraftMatcher fastpath matches 4-gram");
+        check(blk[0] == 40 && blk[1] == 50 && blk[7] == 110, "NgramDraftMatcher fills exact continuation");
+        m.note_fastpath_result(1);
+        check(!m.try_match_fastpath(40, 8, blk, 8), "NgramDraftMatcher cools down after k_acc=1 miss");
+        int64_t sblk[6] = {30, 40, -1, -1, -1, -1};
+        NgramDraftMatcher m2;
+        std::vector<int64_t> p2 = {10, 20, 30, 40, 50, 60, 70, 80, 999, 10, 20};
+        m2.seed_prompt(p2.data(), p2.size());
+        check(m2.try_splice_tail(30, 6, sblk, 4) && sblk[2] == 50 && sblk[5] == 80,
+              "NgramDraftMatcher splices tail when 3-gram + d1 match");
+    }
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace hf {
@@ -58,6 +59,17 @@ inline bool parse_kvarn_mode(const std::string& s, KVarNMode& out) {
         return true;
     }
     return false;
+}
+
+// Cached env toggle for Octave s_PP scaling (default on; =0 restores exact baseline).
+// Explicit override >= 0 bypasses cached env for tests / A/B benchmarks.
+inline bool kvarn_pp_scale_enabled(int override_val = -1) {
+    if (override_val >= 0) return override_val != 0;
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_KVARN_PP_SCALE");
+        return s ? (std::atoi(s) != 0) : true;
+    }();
+    return enabled;
 }
 
 static constexpr int   KVARN_GROUP          = 128;
@@ -133,6 +145,70 @@ __device__ __forceinline__ float kv_warp_max(float v) {
         v = fmaxf(v, o);
     }
     return v;
+}
+
+// Octave projection-preserving per-row scale (s_PP, arXiv:2611.24642).
+// Packs one K row and, when use_pp_scale is set, replaces the row scale with
+// ||row||^2 / (row . k_unit) clamped to [0.5, 2] * sr_best[row], where k_unit
+// is reconstructed from the FP16-stored tile scales so it matches decode.
+template <int D, int K_BITS>
+__device__ __forceinline__ void kvarn_pack_k_row(
+    const float* __restrict__ row_rot,
+    const float* sc_best,
+    float sr_best_r,
+    const float* rtn_scale_s,
+    const float* rtn_zp_s,
+    uint8_t* __restrict__ dst_row,
+    const half* __restrict__ k_s_col_h,
+    const half* __restrict__ k_zp_h,
+    half* __restrict__ k_s_row_out,
+    int r,
+    int lane,
+    bool use_pp_scale) {
+    static_assert(D == 128 || D == 256, "D must be 128 or 256");
+    static_assert(K_BITS == 4, "K_BITS must be 4");
+    constexpr int V = D / 32;
+    constexpr float k_qmax = float((1 << K_BITS) - 1);
+    const float inv_sr = 1.0f / sr_best_r;
+    uint32_t qv[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        const int d = lane * V + i;
+        const float bal = row_rot[d] * inv_sr / sc_best[d];
+        const float qf  = rintf((bal - rtn_zp_s[d]) / rtn_scale_s[d]);
+        qv[i] = static_cast<uint32_t>(fminf(fmaxf(qf, 0.0f), k_qmax));
+    }
+    if constexpr (D == 128) {
+        uint16_t packed = static_cast<uint16_t>(
+            qv[0] | (qv[1] << 4) | (qv[2] << 8) | (qv[3] << 12));
+        reinterpret_cast<uint16_t*>(dst_row)[lane] = packed;
+    } else {
+        uint32_t packed =
+            qv[0] | (qv[1] << 4) | (qv[2] << 8) | (qv[3] << 12) |
+            (qv[4] << 16) | (qv[5] << 20) | (qv[6] << 24) | (qv[7] << 28);
+        reinterpret_cast<uint32_t*>(dst_row)[lane] = packed;
+    }
+    if (use_pp_scale) {
+        float norm2 = 0.0f;
+        float dot_kk = 0.0f;
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            const int d = lane * V + i;
+            const float k_unit = float(qv[i]) * __half2float(k_s_col_h[d]) + __half2float(k_zp_h[d]);
+            const float x = row_rot[d];
+            norm2  += x * x;
+            dot_kk += x * k_unit;
+        }
+        norm2  = kv_warp_sum(norm2);
+        dot_kk = kv_warp_sum(dot_kk);
+        if (lane == 0) {
+            float s_pp = sr_best_r;
+            if (dot_kk > 1e-8f * norm2) {
+                s_pp = fminf(fmaxf(norm2 / dot_kk, 0.5f * sr_best_r), 2.0f * sr_best_r);
+            }
+            k_s_row_out[r] = __float2half(s_pp);
+        }
+    }
 }
 
 // Orthonormal Sylvester Fast Walsh-Hadamard Transform (H / sqrt(D)) in registers.
@@ -284,17 +360,19 @@ __device__ __forceinline__ void kvarn_acc_v_lane(
 // Output: sc_best[D] (per-channel scale), sr_best[128] (per-token scale) in smem
 // Requires CTA = 256 threads (8 warps).
 // ============================================================================
+// Note: omit __restrict__ on CTA-shared LDS parameters; LLVM 24 (gfx1100)
+// otherwise treats them as noalias and can hoist LDS reads across __syncthreads().
 template <int D>
-__device__ void kvarn_sinkhorn_cta(
+__device__ __forceinline__ void kvarn_sinkhorn_cta(
     const float* __restrict__ rot, // [128, D] FP32
-    float* __restrict__ s_col,     // [D] LDS
-    float* __restrict__ s_row,     // [128] LDS
-    float* __restrict__ log_sc,    // [D] LDS
-    float* __restrict__ log_sr,    // [128] LDS
-    float* __restrict__ sc_best,   // [D] LDS
-    float* __restrict__ sr_best,   // [128] LDS
-    float* __restrict__ tmp_std,   // [D] LDS (reused for col_std / row_std reductions)
-    float* __restrict__ warp_red)  // [16] LDS (8 min + 8 max)
+    float* s_col,                  // [D] LDS
+    float* s_row,                  // [128] LDS
+    float* log_sc,                 // [D] LDS
+    float* log_sr,                 // [128] LDS
+    float* sc_best,                // [D] LDS
+    float* sr_best,                // [128] LDS
+    float* tmp_std,                // [D] LDS (reused for col_std / row_std reductions)
+    float* warp_red)               // [16] LDS (8 min + 8 max)
 {
     static_assert(D == 128 || D == 256, "D must be 128 or 256");
     constexpr int G = KVARN_GROUP;
@@ -378,6 +456,7 @@ __device__ void kvarn_sinkhorn_cta(
         }
         out_min = fmaxf(gmin, 1e-8f);
         out_max = gmax;
+        __syncthreads();
     };
 
     // Initial imbalance
@@ -459,7 +538,8 @@ void kvarn_quantize_tiles_kernel(
     uint8_t* __restrict__ dst_tiles,   // destination byte pool
     size_t dst_tile_stride,            // bytes between consecutive tile slots
     size_t dst_head_stride,            // bytes between consecutive kv heads in a tile
-    int tile_dst_base)                 // first destination tile index
+    int tile_dst_base,                  // first destination tile index
+    bool use_pp_scale = true)                  // Octave projection-preserving row scale
 {
     static_assert(D == 128 || D == 256, "D must be 128 or 256");
     static_assert(K_BITS == 4, "K_BITS must be 4");
@@ -545,28 +625,14 @@ void kvarn_quantize_tiles_kernel(
 
     // Pack K in token-major [G, D/2]
     uint8_t* k_packed_base = tile_out + L.k_packed_off;
+    const half* k_s_col_h  = reinterpret_cast<const half*>(tile_out + L.k_s_col_off);
+    const half* k_zp_h     = reinterpret_cast<const half*>(tile_out + L.k_zp_off);
+    half* k_s_row_out      = reinterpret_cast<half*>(tile_out + L.k_s_row_off);
     for (int r = warp; r < G; r += 8) {
-        const float inv_sr = 1.0f / sr_best[r];
-        const float* row_rot = rot + r * D;
-        uint8_t* dst_row = k_packed_base + r * L.k_row_bytes;
-        uint32_t qv[V];
-#pragma unroll
-        for (int i = 0; i < V; ++i) {
-            const int d = lane * V + i;
-            float bal = row_rot[d] * inv_sr / sc_best[d];
-            float qf  = rintf((bal - rtn_zp_s[d]) / rtn_scale_s[d]);
-            qv[i] = static_cast<uint32_t>(fminf(fmaxf(qf, 0.0f), k_qmax));
-        }
-        if constexpr (D == 128) {
-            uint16_t packed = static_cast<uint16_t>(
-                qv[0] | (qv[1] << 4) | (qv[2] << 8) | (qv[3] << 12));
-            reinterpret_cast<uint16_t*>(dst_row)[lane] = packed;
-        } else {
-            uint32_t packed =
-                qv[0] | (qv[1] << 4) | (qv[2] << 8) | (qv[3] << 12) |
-                (qv[4] << 16) | (qv[5] << 20) | (qv[6] << 24) | (qv[7] << 28);
-            reinterpret_cast<uint32_t*>(dst_row)[lane] = packed;
-        }
+        kvarn_pack_k_row<D, K_BITS>(
+            rot + r * D, sc_best, sr_best[r], rtn_scale_s, rtn_zp_s,
+            k_packed_base + r * L.k_row_bytes,
+            k_s_col_h, k_zp_h, k_s_row_out, r, lane, use_pp_scale);
     }
     __syncthreads();
 

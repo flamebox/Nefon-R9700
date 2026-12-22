@@ -283,4 +283,22 @@ private:
     cudaGraphExec_t graph_ingest_exec_[9] = {};
 };
 
+// Test-only entry point (nefon/tests/test_df2_fused_kv.cu): Q8 K/V projection
+// dispatch used by Qwen4DFlash2::ingest_taps for M in 1..8.
+void test_launch_df2_kv_q8(
+    const __nv_bfloat16* A,
+    int8_t* A_q8,
+    float* A_sc,
+    const int8_t* Wk_q8,
+    const __nv_bfloat16* Sk,
+    __nv_bfloat16* Ck,
+    const int8_t* Wv_q8,
+    const __nv_bfloat16* Sv,
+    __nv_bfloat16* Cv,
+    int M,
+    int Nkv,
+    int K,
+    bool fused,
+    cudaStream_t stream);
+
 } // namespace hf

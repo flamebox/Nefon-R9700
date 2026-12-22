@@ -204,7 +204,7 @@ bool test_kvarn_attention() {
 
     dim3 grid(NUM_TILES, 1);
     kvarn_quantize_tiles_kernel<D, 4, V_BITS, __nv_bfloat16><<<grid, 256>>>(
-        d_k, d_v, D, D, d_rot, d_tiles, L.tile_bytes, L.tile_bytes, 0);
+        d_k, d_v, D, D, d_rot, d_tiles, L.tile_bytes, L.tile_bytes, 0, true);
     test_kvarn_attn_kernel<D, V_BITS><<<1, 32>>>(d_q, d_tiles, NUM_TILES, d_out);
     HF_CUDA_CHECK(cudaDeviceSynchronize());
 

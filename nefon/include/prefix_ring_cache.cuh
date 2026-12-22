@@ -12,6 +12,7 @@
 #include "kernel_contract.cuh"
 #include "prefix_hash.hpp"
 #include "prefix_disk_spill.hpp"
+#include "photon_adapter.cuh" // Tier2ColdKvPool (Tier-2 aware capture/restore)
 
 namespace hf {
 
@@ -60,14 +61,25 @@ public:
     static constexpr size_t STATE_IDX_RAW_BYTES = ModelConfig::NUM_QSA_LAYERS * 4 * ModelConfig::QSA_IDX_HEAD_DIM * sizeof(half);
     static constexpr size_t STATE_TOTAL_BYTES   = STATE_GDN_BYTES + STATE_GDN_CONV_BYTES + STATE_PLE_CONV_BYTES + STATE_IDX_RAW_BYTES;
 
+    // STATETIER Value-Axis INT8 resting GDN imprint (arXiv:2612.07603):
+    // 960 heads x [DK=128, DV=128], quantized along K with one FP32 scale per V column.
+    static constexpr int STATE_GDN_I8_HEADS = ModelConfig::NUM_GDN_LAYERS * ModelConfig::GDN_NUM_V_HEADS; // 960
+    static constexpr size_t STATE_GDN_I8_DATA_BYTES =
+        static_cast<size_t>(STATE_GDN_I8_HEADS) * ModelConfig::GDN_K_HEAD_DIM * ModelConfig::GDN_V_HEAD_DIM;
+    static constexpr size_t STATE_GDN_I8_SCALE_BYTES =
+        static_cast<size_t>(STATE_GDN_I8_HEADS) * ModelConfig::GDN_V_HEAD_DIM * sizeof(float);
+    static constexpr size_t STATE_GDN_I8_BYTES = STATE_GDN_I8_DATA_BYTES + STATE_GDN_I8_SCALE_BYTES;
+
     PrefixRingCache() = default;
     ~PrefixRingCache();
 
     // Initialize ring pools inside the pre-allocated HugePage region (`host_dma.prefix_ring_ptr()`).
     // `kv_pct` defaults to 67 (2/3 KV / 1/3 state); raise to 85 for 200K+ multi-user workloads.
     // `kv_mode` selects the compact KVarN slot layout; OFF keeps the historical 22.5 MiB INT8 chunk.
+    // `gdn_state_int8_override`: -1 = NEFON_STATETIER_INT8 env, 0 = FP32 baseline, 1 = Value-Axis INT8.
     void init(void* hugepage_base, size_t total_bytes, int kv_pct = 67,
-              kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF);
+              kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF,
+              int gdn_state_int8_override = -1);
     bool init_disk_spill(const std::string& spill_dir, size_t max_bytes, uint32_t kv_layout_tag = 0);
     void spill_all_live_to_disk();
     void flush_disk_spill();
@@ -96,6 +108,9 @@ public:
     uint64_t total_restores() const { return total_restores_.load(std::memory_order_relaxed); }
     double total_restore_ms() const { return static_cast<double>(total_restore_us_.load(std::memory_order_relaxed)) / 1000.0; }
     size_t kv_chunk_bytes() const { return kv_chunk_bytes_; }
+    bool gdn_state_int8() const { return gdn_state_int8_; }
+    size_t state_gdn_bytes() const { return state_gdn_bytes_; }
+    size_t state_slot_bytes() const { return state_slot_bytes_; }
 
     // Sub-block active-session tail snapshot telemetry (KVarN only).
     int tail_slots() const { return num_tail_slots_; }
@@ -167,7 +182,8 @@ public:
         const QsaPagedKvCache& kv,
         const uint8_t* chunk_exact_blk_mask_512,
         void* gpu_scratch,
-        cudaStream_t stream_compute
+        cudaStream_t stream_compute,
+        const Tier2ColdKvPool* tier2 = nullptr
     );
 
     // Hash of the first `n_blocks` 2,048-token blocks of `tokens`: the key of that boundary.
@@ -178,9 +194,11 @@ public:
     int lookup_longest_prefix(const int64_t* tokens, int total_len, Hash128& out_hash,
                               TailMatch* out_tail = nullptr,
                               const VisualHashCtx* vc = nullptr,
-                              bool require_exact_state_leaf = false) const;
+                              bool require_exact_state_leaf = false,
+                              int pinned_prefix = 0, Hash128 tenant_salt = {}) const;
 
-    // Restore matched prefix (`out_hash`) from Host HugePages (or L3 NVMe spillover) -> GPU VRAM.
+    // Restore matched prefix (`out_hash`) from Host HugePages (or L3 NVMe spillover) -> GPU VRAM
+    // (+ Tier-2 Cold KV DRAM when `tier2` is given and the prefix is longer than the VRAM pool).
     // Returns restored prefix length in tokens (0 if entry was invalidated).
     // `out_info` receives the leaf's compressed range when the restore succeeds.
     // `out_exact_blk_mask` (if non-null) receives the stitched 1-byte-per-4-tok-block mask [0..restored/4).
@@ -193,8 +211,12 @@ public:
         cudaStream_t stream_compute,
         LeafInfo* out_info = nullptr,
         std::vector<uint8_t>* out_exact_blk_mask = nullptr,
-        bool skip_state_copy = false
+        bool skip_state_copy = false,
+        Tier2ColdKvPool* tier2 = nullptr
     ) const;
+
+    // KV chunks (L2 DRAM or L3) served by the last restore_prefix() call.
+    uint64_t dram_chunk_hits() const { return dram_chunk_hits_; }
 
     // Read a leaf's compressed range and tile list without restoring. False for an
     // unknown leaf; `out` is untouched then.
@@ -205,7 +227,8 @@ public:
     bool copy_gdn_state(const Hash128& leaf_hash, void* dst_gpu, cudaStream_t stream) const;
 
     // Capture a newly completed 2,048-token boundary `[prefix_len - 2048 .. prefix_len - 1]`
-    // into the HugePage ring (packs the 22.5 MiB KV chunk + 61.56 MiB recurrent state via async D2H).
+    // into the HugePage ring (packs the 22.5 MiB KV chunk + 61.56 MiB recurrent state via async D2H;
+    // a chunk that lives in Tier-2 Cold KV is packed host-side from DRAM when `tier2` is given).
     void capture_boundary(
         const Hash128& parent_hash,
         const Hash128& boundary_hash,
@@ -218,11 +241,13 @@ public:
         int comp_end = 0,
         bool pin = false,
         bool supersede_parent_state = false,
-        const uint8_t* chunk_exact_blk_mask_512 = nullptr
+        const uint8_t* chunk_exact_blk_mask_512 = nullptr,
+        const Tier2ColdKvPool* tier2 = nullptr
     );
 
     // Capture ONLY the 22.5 MiB QSA KV chunk at `[prefix_len - 2048 .. prefix_len - 1]`
     // (no state_slot consumed; used for intermediate PHOTON chunks before a full boundary leaf).
+    // A chunk beyond the VRAM pool is packed from Tier-2 Cold KV when `tier2` is given.
     void capture_kv_only_boundary(
         const Hash128& parent_hash,
         const Hash128& boundary_hash,
@@ -231,7 +256,8 @@ public:
         void* gpu_scratch,
         cudaStream_t stream_compute,
         bool pin = false,
-        const uint8_t* chunk_exact_blk_mask_512 = nullptr
+        const uint8_t* chunk_exact_blk_mask_512 = nullptr,
+        const Tier2ColdKvPool* tier2 = nullptr
     );
 
 
@@ -319,6 +345,7 @@ private:
 
     mutable std::unordered_map<Hash128, ImprintEntry, Hash128Hasher> entries_;
     mutable PrefixDiskSpill spill_;
+    mutable uint64_t dram_chunk_hits_ = 0;
 
     kvarn::KVarNMode kv_mode_ = kvarn::KVarNMode::OFF;
     size_t kv_chunk_bytes_ = KV_CHUNK_BYTES;
@@ -326,7 +353,9 @@ private:
     size_t kv_main_copy_bytes_ = KV_CHUNK_BYTES;
     size_t kv_main_sink_off_ = 0;
     size_t kv_main_sink_bytes_ = 0;
-
+    bool gdn_state_int8_ = false;
+    size_t state_gdn_bytes_ = STATE_GDN_BYTES;
+    size_t state_slot_bytes_ = STATE_TOTAL_BYTES;
     uint8_t* tail_pool_base_ = nullptr;
     int num_tail_slots_ = 0;
     size_t tail_slot_bytes_ = 0;
@@ -361,6 +390,18 @@ private:
     mutable std::atomic<uint64_t> tail_hits_{0};
     int async_dma_override_ = -1;
 };
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+// Value-Axis INT8 resting GDN state kernels (Grid 960 heads, Block 128 V-columns, stride-1 V).
+__global__ __launch_bounds__(128)
+void gdn_state_fp32_to_i8_kernel(const float* __restrict__ src,
+                                 int8_t* __restrict__ dst_i8,
+                                 float* __restrict__ dst_scale);
+__global__ __launch_bounds__(128)
+void gdn_state_i8_to_fp32_kernel(const int8_t* __restrict__ src_i8,
+                                 const float* __restrict__ src_scale,
+                                 float* __restrict__ dst);
+#endif
 
 // Pack / unpack the 2,048-token QSA KV chunk starting at `tok_start` (multiple of BLOCK_TOKENS) to / from a
 // contiguous GPU staging buffer of PrefixRingCache::KV_CHUNK_BYTES (all 10 layers, K/V int8 + scales + idx pool).

@@ -359,6 +359,70 @@ __global__ void __launch_bounds__(128) k_q4df2_gemm_qkv_q8_dp4a(
     }
 }
 
+// Fused K+V __dp4a GEMM (1 launch instead of 2, shared quantized A_q8)
+template <int TILE_M>
+__global__ void __launch_bounds__(128) k_q4df2_gemm_kv_q8_dp4a(
+    const int8_t* __restrict__ A_q8,
+    const float* __restrict__ A_sc,
+    const int8_t* __restrict__ Wk, const __nv_bfloat16* __restrict__ Sk, __nv_bfloat16* __restrict__ Ck,
+    const int8_t* __restrict__ Wv, const __nv_bfloat16* __restrict__ Sv, __nv_bfloat16* __restrict__ Cv,
+    int M, int Nkv, int K)
+{
+    const int warp  = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int g_row = blockIdx.x * 4 + warp;
+    if (g_row >= 2 * Nkv) return;
+
+    const int8_t* W;
+    const __nv_bfloat16* S;
+    __nv_bfloat16* C;
+    int row;
+    if (g_row < Nkv) {
+        W = Wk; S = Sk; C = Ck; row = g_row;
+    } else {
+        W = Wv; S = Sv; C = Cv; row = g_row - Nkv;
+    }
+
+    const int K32 = K >> 5;
+    const uint4* w16 = reinterpret_cast<const uint4*>(W + (size_t)row * K);
+    const __nv_bfloat16* wsc_row = S + (size_t)row * K32;
+
+    float acc[TILE_M];
+#pragma unroll
+    for (int m = 0; m < TILE_M; ++m) acc[m] = 0.0f;
+
+    for (int blk = lane; blk < K32; blk += 32) {
+        const uint4 w0 = w16[blk * 2 + 0];
+        const uint4 w1 = w16[blk * 2 + 1];
+        const float wsc = bf16_to_f32(wsc_row[blk]);
+#pragma unroll
+        for (int m = 0; m < TILE_M; ++m) {
+            if (m < M) {
+                const uint4* a16 = reinterpret_cast<const uint4*>(A_q8 + (size_t)m * K) + blk * 2;
+                const uint4 a0 = a16[0];
+                const uint4 a1 = a16[1];
+                int isum = 0;
+                isum = __dp4a(static_cast<int>(w0.x), static_cast<int>(a0.x), isum);
+                isum = __dp4a(static_cast<int>(w0.y), static_cast<int>(a0.y), isum);
+                isum = __dp4a(static_cast<int>(w0.z), static_cast<int>(a0.z), isum);
+                isum = __dp4a(static_cast<int>(w0.w), static_cast<int>(a0.w), isum);
+                isum = __dp4a(static_cast<int>(w1.x), static_cast<int>(a1.x), isum);
+                isum = __dp4a(static_cast<int>(w1.y), static_cast<int>(a1.y), isum);
+                isum = __dp4a(static_cast<int>(w1.z), static_cast<int>(a1.z), isum);
+                isum = __dp4a(static_cast<int>(w1.w), static_cast<int>(a1.w), isum);
+                acc[m] = fmaf(float(isum), wsc * A_sc[(size_t)m * K32 + blk], acc[m]);
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < TILE_M; ++m) {
+        if (m < M) {
+            const float v = warp_sum(acc[m]);
+            if (lane == 0) C[(size_t)m * Nkv + row] = f32_to_bf16(v);
+        }
+    }
+}
+
 // Fused Gate + Up + SiLU*Mul __dp4a GEMM (eliminates d_up write/read & silu launch, reads A_q8 once!)
 template <int TILE_M>
 __global__ void __launch_bounds__(128) k_q4df2_gemm_gate_up_silu_q8_dp4a(
@@ -1046,6 +1110,16 @@ __global__ void __launch_bounds__(32) k_q4df2_topk16_stage2(
         }
         if (lane == ml) ++head;
     }
+
+}
+
+// Cached runtime opt-out for the fused Q8 K/V projection (default on).
+bool df2_fused_kv_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_DF2_FUSED_KV");
+        return s == nullptr || s[0] != '0';
+    }();
+    return enabled;
 }
 
 } // namespace
@@ -1345,6 +1419,10 @@ void Qwen4DFlash2::ingest_taps(
     if (tap_offset + M > max_tap_chunk_) M = max_tap_chunk_ - tap_offset;
     if (M <= 0) return;
 
+    const int kv_dim = H_KV * HEAD_DIM;
+    const bool use_fused_kv = df2_fused_kv_enabled() && prec_ == WeightPrec::Q8 &&
+                              M <= 8 && (H & 31) == 0;
+
     auto gemm_mat = [&](const __nv_bfloat16* A, const WeightMat& mat, __nv_bfloat16* C, int m, int n, int k) {
         if (m > 8 && cublas != nullptr && (prec_ == WeightPrec::BF16 || d_work_scratch != nullptr)) {
             const __nv_bfloat16* w_bf16 = nullptr;
@@ -1398,23 +1476,39 @@ void Qwen4DFlash2::ingest_taps(
         }
     };
 
-    // Fast HIP/CUDA graph path for decode commit ingest (M in 1..8, tap_offset == 0): 22 kernels -> 1 launch!
+    auto quant_ctx_q8 = [&](int m) {
+        const int total_warps = m * (H >> 5);
+        k_q4df2_quant_act_q8<<<(total_warps + 7) / 8, 256, 0, stream>>>(d_ctx_h_, d_act_q8_, d_act_sc_, m, H);
+    };
+    auto gemm_kv_fused_q8 = [&](const LayerWeights& lw, int m) {
+        k_q4df2_gemm_kv_q8_dp4a<8><<<(2 * kv_dim + 3) / 4, 128, 0, stream>>>(
+            d_act_q8_, d_act_sc_,
+            static_cast<const int8_t*>(lw.k_proj.w), lw.k_proj.scale, d_ctx_k_,
+            static_cast<const int8_t*>(lw.v_proj.w), lw.v_proj.scale, d_ctx_v_,
+            m, kv_dim, H);
+    };
+
+    // Fast HIP/CUDA graph path for decode commit ingest (M in 1..8, tap_offset == 0): 1 launch!
     if (tap_offset == 0 && M >= 1 && M <= 8) {
         h_stage_->ingest_pos = start_pos;
         int32_t* d_ingest_pos = d_block_meta_ + 3;
         HF_CUDA_CHECK(cudaMemcpyAsync(d_ingest_pos, &h_stage_->ingest_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         if (graph_ingest_exec_[M] == nullptr) {
-            const int kv_dim = H_KV * HEAD_DIM;
             dim3 g_rope(H_KV, M);
             const int wr_blocks = (M * kv_dim + 255) / 256;
             cudaGraph_t g = nullptr;
             HF_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
             gemm_mat(d_taps_, fc_, d_ctx_h_, M, H, NUM_TAPS * H);
             k_q4df2_rmsnorm<<<M, 256, 0, stream>>>(d_ctx_h_, hidden_norm_, d_ctx_h_, H, rms_eps_);
+            if (use_fused_kv) quant_ctx_q8(M);
             for (int l = 0; l < NUM_LAYERS; ++l) {
                 auto& lw = layers_[l];
-                gemm_mat(d_ctx_h_, lw.k_proj, d_ctx_k_, M, kv_dim, H);
-                gemm_mat(d_ctx_h_, lw.v_proj, d_ctx_v_, M, kv_dim, H);
+                if (use_fused_kv) {
+                    gemm_kv_fused_q8(lw, M);
+                } else {
+                    gemm_mat(d_ctx_h_, lw.k_proj, d_ctx_k_, M, kv_dim, H);
+                    gemm_mat(d_ctx_h_, lw.v_proj, d_ctx_v_, M, kv_dim, H);
+                }
                 k_q4df2_headnorm_rope<<<g_rope, 64, 0, stream>>>(d_ctx_k_, lw.k_norm, H_KV, 0, d_ingest_pos, rope_theta_, rms_eps_);
                 k_q4df2_kv_write_ring<<<wr_blocks, 256, 0, stream>>>(d_ctx_k_, d_ctx_v_, lw.k_ring, lw.v_ring, M, 0, SWA, d_ingest_pos);
             }
@@ -1433,18 +1527,65 @@ void Qwen4DFlash2::ingest_taps(
     k_q4df2_rmsnorm<<<M, 256, 0, stream>>>(d_ctx_h_, hidden_norm_, d_ctx_h_, H, rms_eps_);
 
     // Project K/V into each draft layer's SWA-2048 ring buffer
-    const int kv_dim = H_KV * HEAD_DIM;
     dim3 g_rope(H_KV, M);
     const int wr_blocks = (M * kv_dim + 255) / 256;
+    if (use_fused_kv) quant_ctx_q8(M);
 
     for (int l = 0; l < NUM_LAYERS; ++l) {
         auto& lw = layers_[l];
-        gemm_mat(d_ctx_h_, lw.k_proj, d_ctx_k_, M, kv_dim, H);
-        gemm_mat(d_ctx_h_, lw.v_proj, d_ctx_v_, M, kv_dim, H);
+        if (use_fused_kv) {
+            gemm_kv_fused_q8(lw, M);
+        } else {
+            gemm_mat(d_ctx_h_, lw.k_proj, d_ctx_k_, M, kv_dim, H);
+            gemm_mat(d_ctx_h_, lw.v_proj, d_ctx_v_, M, kv_dim, H);
+        }
         k_q4df2_headnorm_rope<<<g_rope, 64, 0, stream>>>(d_ctx_k_, lw.k_norm, H_KV, start_pos, nullptr, rope_theta_, rms_eps_);
         k_q4df2_kv_write_ring<<<wr_blocks, 256, 0, stream>>>(d_ctx_k_, d_ctx_v_, lw.k_ring, lw.v_ring, M, start_pos, SWA);
     }
     ctx_len_ = start_pos + M;
+}
+
+// Test-only entry point (nefon/tests/test_df2_fused_kv.cu): runs the Q8 K/V
+// projection dispatch used by Qwen4DFlash2::ingest_taps for M in 1..8.
+// fused=true uses k_q4df2_gemm_kv_q8_dp4a with one shared activation quant;
+// fused=false reproduces the baseline separate quant + gemm path for K and V.
+void test_launch_df2_kv_q8(
+    const __nv_bfloat16* A,
+    int8_t* A_q8,
+    float* A_sc,
+    const int8_t* Wk_q8,
+    const __nv_bfloat16* Sk,
+    __nv_bfloat16* Ck,
+    const int8_t* Wv_q8,
+    const __nv_bfloat16* Sv,
+    __nv_bfloat16* Cv,
+    int M,
+    int Nkv,
+    int K,
+    bool fused,
+    cudaStream_t stream)
+{
+    const int total_warps = M * (K >> 5);
+    const int qgrid = (total_warps + 7) / 8;
+    if (fused) {
+        k_q4df2_quant_act_q8<<<qgrid, 256, 0, stream>>>(A, A_q8, A_sc, M, K);
+        k_q4df2_gemm_kv_q8_dp4a<8><<<(2 * Nkv + 3) / 4, 128, 0, stream>>>(
+            A_q8, A_sc, Wk_q8, Sk, Ck, Wv_q8, Sv, Cv, M, Nkv, K);
+        return;
+    }
+    for (int which = 0; which < 2; ++which) {
+        k_q4df2_quant_act_q8<<<qgrid, 256, 0, stream>>>(A, A_q8, A_sc, M, K);
+        const int8_t* W = which == 0 ? Wk_q8 : Wv_q8;
+        const __nv_bfloat16* S = which == 0 ? Sk : Sv;
+        __nv_bfloat16* C = which == 0 ? Ck : Cv;
+        if (Nkv <= 512) {
+            k_q4df2_gemm_q8_dp4a<8, 2><<<dim3((Nkv + 1) / 2, 1), 64, 0, stream>>>(
+                A_q8, A_sc, W, S, C, M, Nkv, K);
+        } else {
+            k_q4df2_gemm_q8_dp4a<8, 4><<<dim3((Nkv + 3) / 4, 1), 128, 0, stream>>>(
+                A_q8, A_sc, W, S, C, M, Nkv, K);
+        }
+    }
 }
 
 void Qwen4DFlash2::forward_block8_hidden(

@@ -10,10 +10,14 @@
 #include <fcntl.h>
 #include <json.hpp>
 #include <stdexcept>
+#include <unordered_map>
+#if defined(_WIN32)
+#include "win_compat.hpp"
+#else
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <unordered_map>
+#endif
 
 namespace hf {
 namespace inkling2 {
@@ -719,13 +723,37 @@ void DFlash2Drafter::init(const std::string& safetensors_path, Inkling2Engine& e
         void* addr = nullptr;
         size_t size = 0;
         size_t data_base = 0;
+#if defined(_WIN32)
+        void* win_file = nullptr;
+        void* win_mapping = nullptr;
+#endif
         struct Entry { size_t off; size_t nbytes; };
         std::unordered_map<std::string, Entry> entries;
         ~SingleSafetensors() {
+#if defined(_WIN32)
+            if (addr) {
+                hf::win::FileMap fm;
+                fm.addr    = addr;
+                fm.size    = size;
+                fm.file    = static_cast<HANDLE>(win_file);
+                fm.mapping = static_cast<HANDLE>(win_mapping);
+                hf::win::unmap_file(fm);
+            }
+#else
             if (addr && addr != MAP_FAILED) munmap(addr, size);
             if (fd >= 0) close(fd);
+#endif
         }
         void open(const std::string& path) {
+#if defined(_WIN32)
+            hf::win::FileMap fm;
+            std::string err;
+            if (!hf::win::map_file_read(path, fm, err)) throw std::runtime_error("DFlash2: " + err);
+            addr        = fm.addr;
+            size        = fm.size;
+            win_file    = fm.file;
+            win_mapping = fm.mapping;
+#else
             fd = ::open(path.c_str(), O_RDONLY);
             if (fd < 0) throw std::runtime_error("DFlash2: cannot open " + path);
             struct stat st{};
@@ -733,6 +761,7 @@ void DFlash2Drafter::init(const std::string& safetensors_path, Inkling2Engine& e
             size = size_t(st.st_size);
             addr = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
             if (addr == MAP_FAILED) throw std::runtime_error("DFlash2: mmap failed");
+#endif
             uint64_t hlen = 0;
             std::memcpy(&hlen, addr, 8);
             data_base = 8 + size_t(hlen);

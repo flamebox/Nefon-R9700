@@ -727,7 +727,8 @@ void launch_kv_cache_write_kvarn(
     int cache_slots,
     kvarn::KVarNMode mode,
     cudaStream_t stream,
-    const int32_t* d_pos = nullptr);
+    const int32_t* d_pos = nullptr,
+    int pp_scale_override = -1);
 
 // Inkling-2 Global Causal Attention reading KVarN (K4V2 / K4V4, G=128) tiles + BF16 sink/tail.
 void launch_inkling2_attention_kvarn(

@@ -190,6 +190,10 @@ private:
         void* addr = nullptr;
         size_t size = 0;
         size_t data_base = 0;
+#if defined(_WIN32)
+        void* win_file = nullptr;
+        void* win_mapping = nullptr;
+#endif
     };
     struct ArraySpan {
         int shard_idx = 0;

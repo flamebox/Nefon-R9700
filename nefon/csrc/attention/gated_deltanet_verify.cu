@@ -2393,7 +2393,9 @@ static void launch_gdn_forward_impl(
         if (is_batch_mode) {
             gdn_causal_conv1d_silu_batch_kernel<<<dim3(ModelConfig::GDN_QKV_DIM / 128, M), 128, 0, stream>>>(
                 qkv_raw_f16, gdn.conv1d, batch_gdn_conv_ptrs, gdn_ord, qkv_conv_f32, M);
-        } else if (M > GDN_MAX_DEC_M) {
+        } else if (M > GDN_MAX_DEC_M && !speculative_verify) {
+            // Prefill conv1d does not populate rep_raw (gdn_replay_qkv_raw) or honor d_branch_b_idx;
+            // on CUDA GDN_MAX_DEC_M=8 < MAX_VERIFY_TOK=16, so speculative verify (e.g. GaaD-lite) must stay on the verify kernel.
             if (!use_fused_conv_norm) {
                 gdn_causal_conv1d_silu_prefill_kernel<<<dim3(ModelConfig::GDN_QKV_DIM / 256, M), 256, 0, stream>>>(
                     qkv_raw_f16, gdn.conv1d, conv_in, conv_out, qkv_conv_f32, M, reset_per_64, (photon_gate != nullptr), span_reset_mask);

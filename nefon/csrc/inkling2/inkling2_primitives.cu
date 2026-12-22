@@ -5609,7 +5609,8 @@ void kvarn_flush_tail_if_full_dpos_kernel(
     const int32_t* __restrict__ d_pos,
     int num_tokens,
     int num_kv_heads,
-    int cache_slots)
+    int cache_slots,
+    bool use_pp_scale = true)
 {
     const int pos0 = *d_pos;
     const int end_pos = pos0 + num_tokens;
@@ -5679,21 +5680,14 @@ void kvarn_flush_tail_if_full_dpos_kernel(
     __syncthreads();
 
     uint8_t* k_packed_base = tile_out + L.k_packed_off;
+    const half* k_s_col_h = reinterpret_cast<const half*>(tile_out + L.k_s_col_off);
+    const half* k_zp_h = reinterpret_cast<const half*>(tile_out + L.k_zp_off);
+    half* k_s_row_out = reinterpret_cast<half*>(tile_out + L.k_s_row_off);
     for (int r = warp; r < G; r += 8) {
-        const float inv_sr = 1.0f / sr_best[r];
-        const float* row_rot = rot + r * D;
-        uint8_t* dst_row = k_packed_base + r * L.k_row_bytes;
-        uint32_t qv[V];
-#pragma unroll
-        for (int i = 0; i < V; ++i) {
-            const int d = lane * V + i;
-            float bal = row_rot[d] * inv_sr / sc_best[d];
-            float qf  = rintf((bal - rtn_zp_s[d]) / rtn_scale_s[d]);
-            qv[i] = static_cast<uint32_t>(fminf(fmaxf(qf, 0.0f), 15.0f));
-        }
-        uint16_t packed = static_cast<uint16_t>(
-            qv[0] | (qv[1] << 4) | (qv[2] << 8) | (qv[3] << 12));
-        reinterpret_cast<uint16_t*>(dst_row)[lane] = packed;
+        kvarn::kvarn_pack_k_row<D, 4>(
+            rot + r * D, sc_best, sr_best[r], rtn_scale_s, rtn_zp_s,
+            k_packed_base + r * L.k_row_bytes,
+            k_s_col_h, k_zp_h, k_s_row_out, r, lane, use_pp_scale);
     }
     __syncthreads();
 
@@ -6544,8 +6538,10 @@ void launch_kv_cache_write_kvarn(
     int cache_slots,
     kvarn::KVarNMode mode,
     cudaStream_t stream,
-    const int32_t* d_pos)
+    const int32_t* d_pos,
+    int pp_scale_override)
 {
+    const bool use_pp_scale = kvarn::kvarn_pp_scale_enabled(pp_scale_override);
     if (num_tokens <= 0 || mode == kvarn::KVarNMode::OFF) return;
     const int kv_stride = num_kv_heads * 128;
     const int v_bits = (mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
@@ -6560,10 +6556,10 @@ void launch_kv_cache_write_kvarn(
         dim3 g_fl(1, num_kv_heads);
         if (v_bits == 2) {
             kvarn_flush_tail_if_full_dpos_kernel<2><<<g_fl, 256, 0, stream>>>(
-                k_tail, v_tail, rot_scratch, kvarn_tiles, d_pos, num_tokens, num_kv_heads, cache_slots);
+                k_tail, v_tail, rot_scratch, kvarn_tiles, d_pos, num_tokens, num_kv_heads, cache_slots, use_pp_scale);
         } else {
             kvarn_flush_tail_if_full_dpos_kernel<4><<<g_fl, 256, 0, stream>>>(
-                k_tail, v_tail, rot_scratch, kvarn_tiles, d_pos, num_tokens, num_kv_heads, cache_slots);
+                k_tail, v_tail, rot_scratch, kvarn_tiles, d_pos, num_tokens, num_kv_heads, cache_slots, use_pp_scale);
         }
         return;
     }
@@ -6606,12 +6602,12 @@ void launch_kv_cache_write_kvarn(
                 kvarn::kvarn_quantize_tiles_kernel<128, 4, 2, __nv_bfloat16, true><<<grid, 256, 0, stream>>>(
                     k_tail + static_cast<size_t>(half_off) * kv_stride,
                     v_tail + static_cast<size_t>(half_off) * kv_stride,
-                    kv_stride, 128, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
+                    kv_stride, 128, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id, use_pp_scale);
             } else {
                 kvarn::kvarn_quantize_tiles_kernel<128, 4, 4, __nv_bfloat16, true><<<grid, 256, 0, stream>>>(
                     k_tail + static_cast<size_t>(half_off) * kv_stride,
                     v_tail + static_cast<size_t>(half_off) * kv_stride,
-                    kv_stride, 128, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
+                    kv_stride, 128, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id, use_pp_scale);
             }
         }
     }
@@ -6630,12 +6626,12 @@ void launch_kv_cache_write_kvarn(
                 kvarn::kvarn_quantize_tiles_kernel<128, 4, 2, __nv_bfloat16, false><<<grid, 256, 0, stream>>>(
                     k_new + static_cast<size_t>(src_off) * kv_stride,
                     v_new + static_cast<size_t>(src_off) * kv_stride,
-                    kv_stride, 128, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
+                    kv_stride, 128, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id, use_pp_scale);
             } else {
                 kvarn::kvarn_quantize_tiles_kernel<128, 4, 4, __nv_bfloat16, false><<<grid, 256, 0, stream>>>(
                     k_new + static_cast<size_t>(src_off) * kv_stride,
                     v_new + static_cast<size_t>(src_off) * kv_stride,
-                    kv_stride, 128, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
+                    kv_stride, 128, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id, use_pp_scale);
             }
         }
         const int cnt = batch_tiles * 128;

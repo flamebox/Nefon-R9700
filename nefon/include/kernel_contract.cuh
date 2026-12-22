@@ -139,7 +139,17 @@ struct QsaPagedKvCache {
     float* kvarn_rot_scratch = nullptr; // [16 * 2][128][256] FP32 shared quantizer scratch
 
     void init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode = kvarn::KVarNMode::OFF);
-    void reset() { seq_len = 0; }
+    void reset() { seq_len = 0; ring_wrapped_flag = 0; }
+
+    // Optional windowed sliding sink+ring mode (MTP drafter KV cache only; default off).
+    // Logical position -> physical slot mapping is identity while logical_pos < max_tokens,
+    // then wraps inside [ring_sink .. max_tokens). Non-MTP caches keep ring_sink = -1.
+    int ring_sink = -1;            // >= 0 => ring enabled; number of permanent sink tokens
+    int ring_len = 0;              // max_tokens - ring_sink (or max_tokens for no-sink fallback)
+    int ring_wrapped_flag = 0;     // sticky host flag: a write reached logical pos >= max_tokens
+    int32_t* slot_logical_pos = nullptr; // [max_tokens] logical pos per physical slot, -1 = empty
+    bool ring_enabled() const { return ring_sink >= 0 && ring_len > 0 && slot_logical_pos != nullptr; }
+    void reset_ring(cudaStream_t stream = nullptr);
 };
 
 // ============================================================================
@@ -218,6 +228,16 @@ void launch_exl3_linear_prefill(
     bool input_prerotated = false
 );
 
+// Dequantize a 128-aligned row chunk `[n_offset .. n_offset + chunk_n)` of an EXL3 linear
+// with output WHT-128 + svh folded into FP16 `d_w_eff [chunk_n, w.in_features]`.
+void launch_exl3_dequant_wht_svh_chunk_f16(
+    const Exl3Linear& w,
+    int n_offset,
+    int chunk_n,
+    half* d_w_eff,
+    cudaStream_t stream
+);
+
 // Batched Grouped MoE Prefill (M > 8): reads each active 4-bpw expert once per <=16-token group!
 void launch_moe_prefill(
     const half* x,
@@ -225,7 +245,31 @@ void launch_moe_prefill(
     float* out_f32,
     void* scratch,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    cublasHandle_t cublas = nullptr
+);
+
+// PEFT Shared-Expert LoRA delta additions (portable CUDA/HIP kernels for M <= MAX_VERIFY_TOK or cublas==nullptr;
+// optional cuBLAS/hipBLAS GEMM for eager prefill M > MAX_VERIFY_TOK).
+void launch_shared_lora_gate_up_add(
+    const half* x_f16,
+    const SharedExpLoraWeights& lora,
+    float* gate_f32,
+    float* up_f32,
+    void* scratch_buf,
+    int M,
+    cublasHandle_t cublas = nullptr,
+    cudaStream_t stream = nullptr
+);
+
+void launch_shared_lora_down_add(
+    const half* h_act_f16,
+    const SharedExpLoraWeights& lora,
+    float* out_f32,
+    void* scratch_buf,
+    int M,
+    cublasHandle_t cublas = nullptr,
+    cudaStream_t stream = nullptr
 );
 
 // Input is ALREADY suh * x -> WHT-128 rotated: decode path for M <= 8, prefill path for M > 8.
@@ -252,6 +296,8 @@ struct Exl3MultiProj6 {
     const half* gdn_conv_in    = nullptr; // [8192, 3]
     half*       gdn_conv_out   = nullptr; // [8192, 3]
     float*      gdn_qkv_silu   = nullptr; // [8192] FP32 post-conv+SiLU output
+    // Optional fused SiLU(proj0) * proj1 -> FP16 output (when count == 2 && out_n[0] == out_n[1]):
+    half*       fuse_silu_mul_out = nullptr;
 };
 
 void launch_exl3_multi_linear_6bit(
@@ -259,6 +305,100 @@ void launch_exl3_multi_linear_6bit(
     void* scratch,
     const Exl3MultiProj6& spec,
     int M,
+    cudaStream_t stream
+);
+
+// Additive k-bit (4, 5, 6) multi-projection launcher (delegates 6-bit directly to launch_exl3_multi_linear_6bit).
+void launch_exl3_multi_linear_kbit(
+    const half* x,
+    void* scratch,
+    const Exl3MultiProj6& spec,
+    int M,
+    int bits,
+    cudaStream_t stream
+);
+
+struct Exl3GroupOp {
+    static constexpr int kMaxBatch = 24;
+    int count = 0;
+    int K = 0;
+    int N = 0;
+    int bits = 0;
+    const uint16_t* trellis[kMaxBatch] = {};
+    const half*     suh[kMaxBatch]     = {};
+    const half*     svh[kMaxBatch]     = {};
+    const half*     x[kMaxBatch]       = {};
+    float*          y_f32[kMaxBatch]   = {};
+    half*           y_f16[kMaxBatch]   = {};
+};
+
+void launch_exl3_group_linear(
+    const Exl3GroupOp& op,
+    void* scratch,
+    int M,
+    cudaStream_t stream
+);
+
+// Device-resident descriptor for zero-sync / CUDA-Graph-safe grouped EXL3 linear (used by DSV41 MoE).
+// Kernels read d_op->count on device and early-exit for b >= d_op->count.
+struct Exl3DevGroupOp {
+    static constexpr int kMaxBatch = 96;
+    int count;
+    int pad;
+    const uint16_t* trellis[kMaxBatch];
+    const half*     suh[kMaxBatch];
+    const half*     svh[kMaxBatch];
+    const half*     x[kMaxBatch];
+    float*          y_f32[kMaxBatch];
+};
+
+void launch_exl3_group_linear_dev(
+    const Exl3DevGroupOp* d_op,
+    void* scratch,
+    int max_batch,
+    int K,
+    int N,
+    int bits,
+    int M,
+    cudaStream_t stream
+);
+
+// Additive flat-CSR variable-M fused MoE descriptor & launcher (DSV41; Qwen4 untouched).
+// Eliminates M=T bucket padding and fuses gate/up WHT+SwiGLU+down_suh and down WHT+scatter.
+struct Exl3FlatMoeOp {
+    static constexpr int kMaxExp = 48;   // T <= 8, top_k <= 6
+    static constexpr int kMaxRows = 48;  // sum(m_cnt) <= T * top_k <= 48
+    int32_t num_exp;                     // unique resident experts U <= 48
+    int32_t total_rows;                  // total resident (token, expert) pairs R <= 48
+    const uint16_t* w1_tr[kMaxExp];
+    const half*     w1_suh[kMaxExp];
+    const half*     w1_svh[kMaxExp];
+    const uint16_t* w3_tr[kMaxExp];
+    const half*     w3_suh[kMaxExp];
+    const half*     w3_svh[kMaxExp];
+    const uint16_t* w2_tr[kMaxExp];
+    const half*     w2_suh[kMaxExp];
+    const half*     w2_svh[kMaxExp];
+    int32_t row_off[kMaxExp];
+    int32_t m_cnt[kMaxExp];
+    int32_t tok_row[kMaxRows];
+    int32_t exp_of_row[kMaxRows];
+    float   row_wt[kMaxRows];
+};
+
+void launch_exl3_flat_moe_dev(
+    const Exl3FlatMoeOp* d_op,
+    const half* d_x_f16,       // [T, H]
+    float* d_out_f32,          // [T, H] (accumulated into in-place, deterministic per token)
+    void* scratch,             // >= 32 MiB
+    int max_exp,
+    int max_rows,
+    int T,
+    int H,
+    int inter,
+    int bits_gu,
+    int bits_dn,
+    float swiglu_limit,
     cudaStream_t stream
 );
 
@@ -271,7 +411,9 @@ void launch_moe_decode_verify(
     cudaStream_t stream,
     cudaStream_t stream_aux = nullptr,
     cudaEvent_t ev_fork = nullptr,
-    cudaEvent_t ev_join = nullptr
+    cudaEvent_t ev_join = nullptr,
+    int fuse_override = -1,
+    cublasHandle_t cublas = nullptr
 );
 
 // General MoE forward (handles any M >= 1; chunks M > 8 into verified micro-batches until M2 Regime B)
@@ -290,7 +432,21 @@ void launch_moe_forward(
     cudaStream_t stream,
     cudaStream_t stream_aux = nullptr,
     cudaEvent_t ev_fork = nullptr,
-    cudaEvent_t ev_join = nullptr
+    cudaEvent_t ev_join = nullptr,
+    int fuse_override = -1,
+    cublasHandle_t cublas = nullptr
+);
+
+// Test-only: runs M=1 Router GEMV + Top-8 epilogue (fuse_override: -1=env, 0=baseline, 1=fused).
+void test_launch_moe_router_top8_m1(
+    const half* x,
+    const MoEWeights& moe,
+    int32_t* topk_ids,
+    float* topk_weights,
+    float* shared_scale,
+    void* scratch,
+    int fuse_override,
+    cudaStream_t stream
 );
 
 // ============================================================================
@@ -354,6 +510,18 @@ void launch_ple_engram_forward(
     uint32_t span_reset_mask = 0xFFFFFFFFu,
     const int32_t* d_branch_b_idx = nullptr,
     half* const* batch_ple_conv_ptrs = nullptr
+);
+
+// Test-only: runs the fused PLE key/value projection kernel for M tokens
+// (exercised by tests/test_ple_decode_parity.cu).
+void test_launch_ple_key_val_proj_decode(
+    const half* emb_f16,      // [M, PLE_EMBED_DIM]
+    const half* key_proj,     // [HC_FLAT_DIM, PLE_EMBED_DIM]
+    const half* value_proj,   // [HIDDEN_SIZE, PLE_EMBED_DIM]
+    float* key_out,          // [M, HC_FLAT_DIM]
+    float* val_out,          // [M, HIDDEN_SIZE]
+    int M,
+    cudaStream_t stream
 );
 
 // ============================================================================
@@ -425,7 +593,8 @@ void launch_qsa_kvarn_write_and_flush(
     const int32_t* d_past_len,
     int max_tokens,
     kvarn::KVarNMode mode,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int pp_scale_override = -1
 );
 
 void launch_qsa_lora_qkv_add(
@@ -479,11 +648,30 @@ void launch_qsa_forward(
     const int32_t* d_branch_b_idx = nullptr,      // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
     const QsaBatchDesc* batch_desc = nullptr,     // optional continuous-batching per-slot descriptor (M=1..8 independent reqs)
     int kv_base_offset = 0,                       // optional page-aligned KV offset for single-slot prefill into slot s > 0
-    half* idx_raw_override = nullptr              // optional [10][4][128] idx_raw buffer for single-slot prefill into slot s > 0
+    half* idx_raw_override = nullptr,             // optional [10][4][128] idx_raw buffer for single-slot prefill into slot s > 0
+    int hoist_wht_override = -1                   // optional split-KV KVarN inverse-WHT hoist override (-1 env, 0 off, 1 on)
 );
 
 // Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
 // `[fork_depth + 1 .. fork_depth + count]` in QSA KV + indexer before partial commit.
+// PHOTON-DSA v3: Score last P query tokens against compressed-region QSA Indexer keys [comp_blk_start .. comp_blk_start + n_tiles*12)
+// and reduce per 48-token tile into `out_tile_scores[n_tiles]`.
+void launch_qsa_probe_idx_tile_scores(
+    const half* x_f16,
+    const QSAWeights& qsa,
+    int qsa_ord,
+    const QsaPagedKvCache& kv,
+    const Tier2ColdKvPool* tier2,
+    int P,
+    int q_past_len,
+    int comp_blk_start,
+    int n_tiles,
+    float* out_tile_scores,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+);
+
 void launch_compact_qsa_branch_b(
     QsaPagedKvCache& kv,
     const Qwen4ModelWeights& weights,
@@ -518,7 +706,8 @@ void launch_mtp_single_step(
     float* d_out_logits,
     void* scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int32_t* d_out_tok_i32 = nullptr
 );
 // Graph-capture-safe single MTP draft step:
 //  - gathers token embedding from device-accessible (mapped pinned) `embed_table_dev`

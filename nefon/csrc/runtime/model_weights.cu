@@ -389,20 +389,39 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
     final_mixer = load_gated_residual(loader, arena, "model.language_model.hyper_connection_mixer", false, d_hc_stage, stream);
     lm_head = load_exl3_linear(loader, arena, "lm_head", ModelConfig::HIDDEN_SIZE, ModelConfig::VOCAB_SIZE, stream);
 
-    // 5. Optional Milestone 2 built-in MTP shard (432.2 MiB)
+    // 5. Optional Milestone 2 built-in MTP shard (432.2 MiB).
+    // A different model directory can supply the MTP drafter weights via
+    // --mtp-weights / NEFON_MTP_WEIGHTS. Verification stays exact (the drafter
+    // is only a proposal distribution), so an external head with better
+    // acceptance accelerates any compatible Qwen4 target without touching its
+    // weights or output distribution.
     mtp.loaded = false;
-    if (load_mtp && loader.has_tensor("mtp.fc_hidden.trellis")) {
-        mtp.pre_fc_norm_hidden_p1 = load_norm_f32(loader, arena, "mtp.pre_fc_norm_hidden.weight", 1.0f, stream);
-        mtp.pre_fc_norm_embed_p1  = load_norm_f32(loader, arena, "mtp.pre_fc_norm_embedding.weight", 1.0f, stream);
-        mtp.fc_hidden    = load_exl3_linear(loader, arena, "mtp.fc_hidden", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
-        mtp.fc_embedding = load_exl3_linear(loader, arena, "mtp.fc_embedding", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
+    SafetensorsLoader mtp_loader;
+    const SafetensorsLoader* mtp_src = &loader;
+    const char* mtp_weights_env = std::getenv("NEFON_MTP_WEIGHTS");
+    std::string mtp_weights_dir = (mtp_weights_env != nullptr) ? mtp_weights_env : "";
+    if (load_mtp && !mtp_weights_dir.empty() && mtp_weights_dir != model_dir) {
+        mtp_loader.open_directory(mtp_weights_dir);
+        if (!mtp_loader.has_tensor("mtp.fc_hidden.trellis")) {
+            throw std::runtime_error("NEFON_MTP_WEIGHTS / --mtp-weights directory has no mtp.* tensors: " + mtp_weights_dir);
+        }
+        mtp_src = &mtp_loader;
+        std::fprintf(stderr, "[Weights] MTP drafter tensors loaded from external directory: %s\n",
+                     mtp_weights_dir.c_str());
+    }
+    if (load_mtp && mtp_src->has_tensor("mtp.fc_hidden.trellis")) {
+        const SafetensorsLoader& ml = *mtp_src;
+        mtp.pre_fc_norm_hidden_p1 = load_norm_f32(ml, arena, "mtp.pre_fc_norm_hidden.weight", 1.0f, stream);
+        mtp.pre_fc_norm_embed_p1  = load_norm_f32(ml, arena, "mtp.pre_fc_norm_embedding.weight", 1.0f, stream);
+        mtp.fc_hidden    = load_exl3_linear(ml, arena, "mtp.fc_hidden", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
+        mtp.fc_embedding = load_exl3_linear(ml, arena, "mtp.fc_embedding", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
         mtp.layer0.layer_idx = 0;
         mtp.layer0.is_qsa = true;
-        mtp.layer0.attn_hc = load_gated_residual(loader, arena, "mtp.layers.0.attn_hyper_connection", true, d_hc_stage, stream);
-        mtp.layer0.mlp_hc  = load_gated_residual(loader, arena, "mtp.layers.0.mlp_hyper_connection", true, d_hc_stage, stream);
-        load_qsa_block(loader, arena, "mtp.layers.0.self_attn", mtp.layer0.qsa, stream);
-        load_moe_block(loader, arena, "mtp.layers.0.mlp", mtp.layer0.moe, stream);
-        mtp.final_mixer = load_gated_residual(loader, arena, "mtp.hyper_connection_mixer", false, d_hc_stage, stream);
+        mtp.layer0.attn_hc = load_gated_residual(ml, arena, "mtp.layers.0.attn_hyper_connection", true, d_hc_stage, stream);
+        mtp.layer0.mlp_hc  = load_gated_residual(ml, arena, "mtp.layers.0.mlp_hyper_connection", true, d_hc_stage, stream);
+        load_qsa_block(ml, arena, "mtp.layers.0.self_attn", mtp.layer0.qsa, stream);
+        load_moe_block(ml, arena, "mtp.layers.0.mlp", mtp.layer0.moe, stream);
+        mtp.final_mixer = load_gated_residual(ml, arena, "mtp.hyper_connection_mixer", false, d_hc_stage, stream);
         mtp.loaded = true;
     }
     if (d_hc_stage != nullptr) {

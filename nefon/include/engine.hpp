@@ -264,7 +264,7 @@ public:
     int  spec_max_draft_k() const {
         if (dflash2_.loaded()) return std::min(cfg_.dfly2_draft_k, Qwen4DFlash2::MAX_DRAFT);
         if (dfly2_.loaded) return cfg_.dfly2_draft_k;
-        if (weights_.mtp.loaded) return std::min(cfg_.dfly2_draft_k, 3);
+        if (weights_.mtp.loaded) return std::min(cfg_.dfly2_draft_k, 5);
         return 0;
     }
     // Capacity of the MTP drafter KV window (tokens). The drafter KV is a *window*:

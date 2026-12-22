@@ -10,6 +10,7 @@
 #include "json.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -1045,6 +1046,17 @@ int main() {
         auto o2 = parse_serve_cli(6, const_cast<char**>(av2));
         check(o2.enable_dflash2 == false && o2.mtp1_model_path == "/tmp/mtp1.gguf",
               "CLI --no-dflash2 and --mtp1-model parsed cleanly");
+    }
+    {
+        const char* av[] = {"nefon-serve", "--model", "m", "--mtp", "--mtp-weights", "/tmp/mtp_draft"};
+        auto o = parse_serve_cli(6, const_cast<char**>(av));
+        check(o.ecfg.load_mtp && o.mtp_weights_dir == "/tmp/mtp_draft" && o.unknown_flags.empty(),
+              "CLI --mtp-weights <dir> parsed cleanly");
+        apply_serve_cli_env(o);
+        const char* env = std::getenv("NEFON_MTP_WEIGHTS");
+        check(env != nullptr && std::string(env) == "/tmp/mtp_draft",
+              "--mtp-weights exports NEFON_MTP_WEIGHTS");
+        if (env != nullptr) unsetenv("NEFON_MTP_WEIGHTS");
     }
     {
         NgramDraftMatcher m;

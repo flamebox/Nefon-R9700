@@ -6292,14 +6292,16 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     int64_t verify_tokens[DualSlotRecurrentState::MAX_VERIFY_TOK] = {};
     verify_tokens[0] = pending_token;
 
-    // The drafter KV is a bounded window over the sequence. When it runs out of room we
-    // restart it instead of giving up on speculation: RoPE is relative, so a fresh window
-    // stays numerically valid, the drafter merely loses the older context.
+    // The drafter KV is a bounded window over the sequence. With the windowed ring
+    // enabled, logical positions stay monotonic and physical slots wrap; only the
+    // legacy linear window needs to restart at 0 when it runs out of room.
+    const bool mtp_ring_on = mtp_kv_.ring_enabled();
     int mtp_base_pos = mtp_kv_.seq_len;
-    if (mtp_base_pos + draft_k + 1 > mtp_kv_.max_tokens) {
+    if (!mtp_ring_on && mtp_base_pos + draft_k + 1 > mtp_kv_.max_tokens) {
         mtp_base_pos = 0;
         mtp_kv_.seq_len = 0;
     }
+    static const bool trace_step = (std::getenv("NEFON_TRACE_STEP") != nullptr);
     const float* cur_streams = d_prev_streams_;
     float* next_streams = d_mtp_streams_a_;
     float* alt_streams  = d_mtp_streams_b_;
@@ -6329,8 +6331,19 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
 
     // Graph path: device-side token/pos state + pinned-mapped embed gather, zero host syncs
     // between draft tokens (all K draft steps are K back-to-back graph launches on one stream).
-    const bool use_mtp_graph = !mtp_draft_graph_disabled_ &&
+    // The captured draft graph routes QSA through d_past_len, which has no ring mapping, so
+    // switch to the eager host-position loop once the ring window has wrapped or is about to.
+    const bool mtp_ring_needs_eager = mtp_ring_on &&
+        (mtp_kv_.ring_wrapped_flag != 0 ||
+         mtp_base_pos + draft_k + 1 > mtp_kv_.max_tokens);
+    const bool use_mtp_graph = !mtp_draft_graph_disabled_ && !mtp_ring_needs_eager &&
         graph_mtp_step_[0] != nullptr && graph_mtp_step_[1] != nullptr;
+    if (trace_step) {
+        std::fprintf(stderr, "[TRACE] mtp step_seq=%d k=%d graph=%d base=%d pending=%lld\n",
+                     kv_.seq_len, draft_k, use_mtp_graph ? 1 : 0, mtp_base_pos,
+                     (long long)pending_token);
+        std::fflush(stderr);
+    }
     if (use_mtp_graph) {
         HF_CUDA_CHECK(cudaMemcpyAsync(d_mtp_streams_a_, d_prev_streams_,
                                       static_cast<size_t>(ModelConfig::HC_FLAT_DIM) * sizeof(float),
@@ -6384,6 +6397,12 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     // Graph path: zero host sync between draft graph launches, GPU-packed verify input, and
     // speculative verify reads draft tokens directly from the device token buffer.
     const int M = draft_k + 1;
+    if (trace_step) {
+        std::fprintf(stderr, "[TRACE] mtp verify_start seq=%d M=%d drafts=%lld,%lld,%lld\n",
+                     kv_.seq_len, M, (long long)verify_tokens[1],
+                     (long long)verify_tokens[2], (long long)verify_tokens[3]);
+        std::fflush(stderr);
+    }
     SpeculativeAcceptResult res{};
     if (use_mtp_graph) {
         int64_t dummy_tokens[DualSlotRecurrentState::MAX_VERIFY_TOK] = {};
@@ -6419,6 +6438,11 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
 
     res.num_emitted = res.num_accepted_drafts + 1;
     gaad_lite_truncate_emitted(res, stop_token);
+    if (trace_step) {
+        std::fprintf(stderr, "[TRACE] mtp verify_done seq=%d acc=%d emitted=%d -> commit\n",
+                     kv_.seq_len, res.num_accepted_drafts, res.num_emitted);
+        std::fflush(stderr);
+    }
 
     // 4. Commit (num_accepted_drafts + 1) tokens via 0 ns swap or ~18 us parallel replay!
     commit_speculative(verify_tokens, res.num_emitted, M);
@@ -6449,6 +6473,11 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     }
     mtp_kv_.seq_len = mtp_ring ? (mtp_base_pos + res.num_emitted)
                                : std::min(mtp_kv_.max_tokens, mtp_base_pos + res.num_emitted);
+    if (trace_step) {
+        std::fprintf(stderr, "[TRACE] mtp commit_done seq=%d mtp_seq=%d\n",
+                     kv_.seq_len, mtp_kv_.seq_len);
+        std::fflush(stderr);
+    }
     if (do_prof_mtp) {
         const auto t_c1 = clk_t::now();
         auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };

@@ -1573,12 +1573,14 @@ void moe_prefill_build_tasks_kernel(
     int tile_m = 32
 ) {
     const int tid = threadIdx.x; // 0..255
+    if (tile_m <= 0) tile_m = 32; // never spin with take == 0
     expert_cursors[tid] = 0;
     if (tid == 0) {
         int off = 0;
         int ntasks = 0;
         for (int e = 0; e < 256; ++e) {
             int cnt = expert_counts[e];
+            if (cnt < 0) cnt = 0;
             expert_offsets[e] = off;
             int rem = cnt;
             int cur = off;

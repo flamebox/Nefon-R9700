@@ -2954,9 +2954,9 @@ void qsa_gqa8_sparse_fa2_8q_kernel(
         for (int pass = 0; pass < 2; ++pass) {
             const int ti = warp * 2 + pass;
             const int b_id = s_blk[ti >> 2];
-            if (b_id >= 0) {
+            if (b_id >= 0 && b_id <= (total_toks_cta >> 2) + 2) {
                 const int tok = b_id * 4 + (ti & 3);
-                if (tok < total_toks_cta) {
+                if (tok >= 0 && tok < total_toks_cta) {
                     const bool in_t2 = (t2_k != nullptr && tok >= vram_cap);
                     const int eff_tok = in_t2 ? (tok - vram_cap) : tok;
                     const size_t kv_off = (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0;
@@ -4710,7 +4710,7 @@ void qsa_tier2_clock_resolve_kernel(
 
     // 1. Lock-free parallel HIT + deduplicated MISS collection across all 256 threads
     for (int m = 0; m < M; ++m) {
-        const int n_sel = sel_cnts[m];
+        const int n_sel = min(max(sel_cnts[m], 0), 512);
         const int32_t* row = sel_blks + static_cast<size_t>(m) * 512;
         for (int i = tid; i < n_sel; i += 256) {
             const int blk = row[i];
@@ -5216,6 +5216,7 @@ __device__ __forceinline__ void qsa_kvarn_attend_token(
     constexpr int D = 256;
     constexpr int V = 8;
     constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(D, 4, V_BITS);
+    if (tok < 0) return;
     const int d0 = lane * V;
     const int tile_id = tok >> 7;
 
@@ -5360,7 +5361,9 @@ void qsa_gqa8_splitkv_kvarn_attend_kernel(
         const int n_sel = min(max(sel_cnts[m], 0), 512);
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         for (int i = split; i < n_sel; i += S_SPLITS) {
-            const int b = blks[i] * 4;
+            const int32_t blk_i = blks[i];
+            if (blk_i < 0 || blk_i > (abs_pos >> 2) + 2) continue;
+            const int b = blk_i * 4;
             for (int j = 0; j < 4; ++j) {
                 const int tok = b + j;
                 if (tok <= abs_pos) {
@@ -6958,7 +6961,7 @@ void qsa_ring_attend_gate_kernel(
             }
         }
     } else {
-        const int n_sel = sel_cnts[m];
+        const int n_sel = min(max(sel_cnts[m], 0), 512);
         const int32_t* blks = sel_blks + static_cast<size_t>(m) * 512;
         for (int i = warp; i < n_sel; i += 8) {
             const int pb = __ldg(blks + i);

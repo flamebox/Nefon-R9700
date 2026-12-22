@@ -45,6 +45,7 @@ struct ServeCliOptions {
     std::string hc_quant = "q8";        // "q8" (default, lossless), "q4" (-300 MiB opt-in), "bf16"
     std::string draft_model_path;       // Optional compact GGUF draft model for speculative decoding
     std::string mtp1_model_path;        // Optional Muse-Glimmer MTP-1 GGUF head (--mtp1-model)
+    std::string mtp_weights_dir;        // Optional external MTP drafter weights dir (--mtp-weights)
     bool enable_dflash2 = true;         // Auto-enable DFlash-2 when available (--no-dflash2 to disable)
     std::string mmproj_path;            // Optional GGUF multimodal vision projector (mmproj-*.gguf)
     int photon_compress = 0;            // 0 = default (4); 2, 4, or 8 for Qwen4Exp Post-L2 PHOTON
@@ -126,6 +127,9 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     if (!opt.ecfg.kv_cache_mode.empty() && opt.ecfg.kv_cache_mode != "int8") {
         setenv("NEFON_KV_CACHE", opt.ecfg.kv_cache_mode.c_str(), 1);
     }
+    if (!opt.mtp_weights_dir.empty()) {
+        setenv("NEFON_MTP_WEIGHTS", opt.mtp_weights_dir.c_str(), 1);
+    }
 }
 
 inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
@@ -174,6 +178,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--t2-idx-int8") { opt.ecfg.t2_idx_int8 = true; opt.ecfg.t2_idx_explicit = true; }
         else if (a == "--min-vram") opt.ecfg.min_vram = true;
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
+        else if (a == "--mtp-weights") opt.mtp_weights_dir = next();
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
         else if (a == "--no-dflash2") { opt.enable_dflash2 = false; }
@@ -404,7 +409,7 @@ inline void print_serve_usage() {
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-ring-file <path>] [--prefix-kv-pct 67] "
                 "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--mmap-ngram] "
                 "[--tier2-kv] [--tier2-max-tokens <tok>] [--t2-cache-blks <N>] [--t2-idx-int8|--t2-idx-fp16] [--min-vram] "
-                "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--no-ngram-draft] "
+                "[--ssd-kv-dir <path> (= --prefix-spill-dir)] [--ssd-kv-gib <N>] [--mtp] [--mtp-weights <dir>] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--dflash2 <dir>] [--no-dflash2] [--draft-k 5] [--photon <path.hfp>] [--lora <dir>] [--lora-scale 1.0] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon|photon-dsa|photon-dsa-fast>] "

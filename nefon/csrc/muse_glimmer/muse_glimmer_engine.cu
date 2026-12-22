@@ -21,6 +21,18 @@ namespace muse_glimmer {
 
 namespace {
 
+// The ggml Q4_K q8_in kernels only exist on CUDA and HIP/gfx11; on other HIP
+// targets they return false without writing their output, so callers that
+// ignore the return value would corrupt the layer. Keep the fast path off
+// there (gfx12 = NEFON_HIP_WMMA_GFX12 only).
+inline bool mg_q8in_available() {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(NEFON_HIP_WMMA_GFX11)
+    return false;
+#else
+    return true;
+#endif
+}
+
 __global__ void mg_f32_to_f16_kernel(const float* __restrict__ in, __half* __restrict__ out, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2half(in[i]);
@@ -565,7 +577,7 @@ void MuseGlimmerEngine::init(const std::string& model_path, const MuseGlimmerIni
 
     if (is_exl3_) {
         d_exl3_x_f16_   = arena_.alloc_typed<__half>(size_t(max_chunk_) * size_t(max_act), "mg_exl3_xf16", 256);
-        d_exl3_scratch_ = arena_.alloc(64ULL << 20, "mg_exl3_scratch", 256);
+        d_exl3_scratch_ = arena_.alloc(exl3_scratch_bytes, "mg_exl3_scratch", 256);
     } else {
         d_x_bf16_   = arena_.alloc_typed<__nv_bfloat16>(size_t(max_chunk_) * size_t(max_act), "mg_xbf16", 256);
         d_y_bf16_   = arena_.alloc_typed<__nv_bfloat16>(size_t(max_chunk_) * size_t(max_act), "mg_ybf16", 256);
@@ -1368,7 +1380,7 @@ void MuseGlimmerEngine::forward_layer_impl(
     const auto& lw = layers_[size_t(l)];
     if (do_prof) cudaEventRecord(ev0, stream_);
 
-        const bool use_q8in = ((M >= (lw.wq.is_q4k_t16 ? 1 : 2)) && M <= 16 && (H & 255) == 0 &&
+        const bool use_q8in = mg_q8in_available() && ((M >= (lw.wq.is_q4k_t16 ? 1 : 2)) && M <= 16 && (H & 255) == 0 &&
                                lw.wq.type == uint32_t(GgmlType::Q4_K) &&
                                lw.wgate.type == uint32_t(GgmlType::Q4_K) &&
                                lw.wk.type == uint32_t(GgmlType::Q4_K) &&
@@ -2265,7 +2277,7 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
 
     auto run_layer = [&](int l, int cur_m, int past_len) {
         const auto& lw = layers_[size_t(l)];
-        const bool use_q8in_p = (cur_m >= 4 && cur_m < 16 && (H & 255) == 0 &&
+        const bool use_q8in_p = mg_q8in_available() && (cur_m >= 4 && cur_m < 16 && (H & 255) == 0 &&
                                  lw.wq.type == uint32_t(GgmlType::Q4_K) &&
                                  lw.wgate.type == uint32_t(GgmlType::Q4_K) &&
                                  lw.wk.type == uint32_t(GgmlType::Q4_K) &&

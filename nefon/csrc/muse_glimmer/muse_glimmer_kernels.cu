@@ -2990,6 +2990,153 @@ void launch_mg_topk64_rows_f32(
     mg_topk64_rows_f32_kernel<<<M, 256, 0, stream>>>(logits, vocab_size, d_argmax_out, d_topk_ids_out, d_topk_vals_out, row_stride);
 }
 
+// DFlash-2 candidate selector: exact two-stage top-16 extraction from FP16 logits.
+// Stage 1: 64 blocks per row each keep their top-16 candidates; stage 2 merges
+// 64*16 candidates into the final sorted top-16 per row.
+__global__ __launch_bounds__(256)
+void mg_topk16_stage1_f16_kernel(
+    const __half* __restrict__ logits,
+    int32_t* __restrict__ blk_ids,
+    float* __restrict__ blk_vals,
+    int V, int stride)
+{
+    __shared__ float s_v[256];
+    __shared__ int32_t s_i[256];
+    const int slot = int(blockIdx.y);
+    const int blk = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int num_blk = int(gridDim.x);
+    const int per_blk = (V + num_blk - 1) / num_blk;
+    const int beg = blk * per_blk;
+    const int end = min(V, beg + per_blk);
+    const __half* row = logits + size_t(slot) * size_t(stride);
+
+    float best_v = -1e30f;
+    int32_t best_i = 0;
+    for (int i = beg + tid; i < end; i += 256) {
+        const float v = __half2float(row[i]);
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    s_v[tid] = best_v;
+    s_i[tid] = best_i;
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float s_wv[32];
+    __shared__ int32_t s_wi[32];
+    float wv = best_v;
+    int32_t wi = best_i;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float mv = wv;
+        int32_t mi = wi;
+        int ml = lane;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+            const int ol = __shfl_xor_sync(0xFFFFFFFFu, ml, off);
+            if (ov > mv || (ov == mv && ol < ml)) { mv = ov; mi = oi; ml = ol; }
+        }
+        if (lane == 0) { s_wv[warp * 4 + k] = mv; s_wi[warp * 4 + k] = mi; }
+        if (lane == ml) wv = -1e30f;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float tv = s_wv[lane];
+        int32_t ti = s_wi[lane];
+        int32_t* oi = blk_ids  + ((size_t)slot * num_blk + blk) * 16;
+        float*   ov = blk_vals + ((size_t)slot * num_blk + blk) * 16;
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            float mv = tv;
+            int32_t mi = ti;
+            int ml = lane;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov2 = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+                const int32_t oi2 = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+                const int ol2 = __shfl_xor_sync(0xFFFFFFFFu, ml, off);
+                if (ov2 > mv || (ov2 == mv && ol2 < ml)) { mv = ov2; mi = oi2; ml = ol2; }
+            }
+            if (lane == 0) { oi[k] = mi; ov[k] = mv; }
+            if (lane == ml) tv = -1e30f;
+        }
+    }
+}
+
+__global__ __launch_bounds__(32)
+void mg_topk16_stage2_kernel(
+    const int32_t* __restrict__ blk_ids,
+    const float* __restrict__ blk_vals,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ d_argmax_out,
+    int num_blk)
+{
+    const int slot = int(blockIdx.x);
+    const int lane = int(threadIdx.x);
+    const int total = num_blk * 16;
+    const int32_t* bi = blk_ids  + size_t(slot) * size_t(total);
+    const float*   bv = blk_vals + size_t(slot) * size_t(total);
+    int32_t* oi = out_ids  + size_t(slot) * 16;
+    float*   ov = out_vals + size_t(slot) * 16;
+
+    float lv[16];
+    int32_t li[16];
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) { lv[k] = -1e30f; li[k] = 0; }
+    for (int j = lane; j < total; j += 32) {
+        const float v = bv[j];
+        if (v <= lv[15]) continue;
+        const int32_t id = bi[j];
+        int pos = 15;
+        while (pos > 0 && v > lv[pos - 1]) {
+            lv[pos] = lv[pos - 1];
+            li[pos] = li[pos - 1];
+            --pos;
+        }
+        lv[pos] = v;
+        li[pos] = id;
+    }
+
+    int head = 0;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        float mv = (head < 16) ? lv[head] : -1e30f;
+        int32_t mi = (head < 16) ? li[head] : 0;
+        int ml = lane;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov2 = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
+            const int32_t oi2 = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
+            const int ol2 = __shfl_xor_sync(0xFFFFFFFFu, ml, off);
+            if (ov2 > mv || (ov2 == mv && ol2 < ml)) { mv = ov2; mi = oi2; ml = ol2; }
+        }
+        if (lane == 0) {
+            oi[k] = mi;
+            ov[k] = mv;
+            if (k == 0) d_argmax_out[slot] = mi;
+        }
+        if (lane == ml) ++head;
+    }
+}
+
+void launch_mg_topk16_rows_f16(
+    const __half* logits, int M, int vocab_size,
+    int32_t* d_argmax_out, int32_t* d_topk_ids_out, float* d_topk_vals_out,
+    int32_t* d_blk_ids, float* d_blk_vals,
+    cudaStream_t stream, int row_stride)
+{
+    if (M <= 0 || vocab_size <= 0) return;
+    const int eff_stride = (row_stride > 0) ? row_stride : vocab_size;
+    const int num_blk = 64;
+    dim3 g1(num_blk, M);
+    mg_topk16_stage1_f16_kernel<<<g1, 256, 0, stream>>>(logits, d_blk_ids, d_blk_vals, vocab_size, eff_stride);
+    mg_topk16_stage2_kernel<<<M, 32, 0, stream>>>(d_blk_ids, d_blk_vals, d_topk_ids_out, d_topk_vals_out, d_argmax_out, num_blk);
+}
+
 void launch_mg_q_norm_rope_batched(
     float* q, const float* q_norm, const int32_t* d_batch_pos,
     int M, int n_heads, float rope_theta, float eps, bool apply_rope, bool neox,

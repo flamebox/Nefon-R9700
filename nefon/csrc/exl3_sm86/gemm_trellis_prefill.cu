@@ -1093,7 +1093,8 @@ void launch_exl3_linear_prefill(
     if (w.w_eff_f16 != nullptr && M >= w.dense_min_m) {
         const half* xin = x;
         if (!input_prerotated) {
-            ScratchBumpAllocator sb(scratch, 64ULL << 20);
+            const size_t sb_cap = (64ULL << 20) + static_cast<size_t>(M) * w.in_features * sizeof(half) + 4096ULL;
+            ScratchBumpAllocator sb(scratch, sb_cap);
             half* x_rot = sb.alloc_typed<half>(static_cast<size_t>(M) * w.in_features);
             launch_wht128_in_f16(x, w.suh, x_rot, M, w.in_features, stream);
             xin = x_rot;
@@ -1227,7 +1228,13 @@ void launch_exl3_linear_prefill(
         return;
     }
 
-    ScratchBumpAllocator sb(scratch, 64ULL << 20);
+    // Prefill chunks up to 2048 tokens can need M*K*2 > 64 MiB for the rotated
+    // activation (e.g. Muse-Glimmer down_proj: 2048*19968*2 = 81.8 MiB). The
+    // caller sizes its EXL3 scratch as 64 MiB + max_chunk*max_act*2.
+    const size_t sb_cap = (64ULL << 20)
+        + (input_prerotated ? 0ULL : static_cast<size_t>(M) * w.in_features * sizeof(half))
+        + 4096ULL;
+    ScratchBumpAllocator sb(scratch, sb_cap);
     const half* x_rot = x;
     if (!input_prerotated) {
         auto* x_rot_buf = sb.alloc_typed<half>(static_cast<size_t>(M) * w.in_features);

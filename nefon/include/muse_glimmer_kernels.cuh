@@ -284,6 +284,17 @@ void launch_mg_topk64_rows_f32(
     cudaStream_t stream,
     int row_stride = 0);
 
+void launch_mg_topk16_rows_f16(
+    const __half* logits,
+    int M, int vocab_size,
+    int32_t* d_argmax_out,
+    int32_t* d_topk_ids_out,
+    float* d_topk_vals_out,
+    int32_t* d_blk_ids,
+    float* d_blk_vals,
+    cudaStream_t stream,
+    int row_stride = 0);
+
 void launch_mg_q_norm_rope_batched(
     float* q, const float* q_norm, const int32_t* d_batch_pos,
     int M, int n_heads, float rope_theta, float eps, bool apply_rope, bool neox,

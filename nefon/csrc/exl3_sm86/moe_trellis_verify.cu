@@ -117,7 +117,41 @@ void exl3_transposed_mma_fast_kernel(
             const wmma_hv_t zero_hv = {};
 
             if constexpr (K_BITS == 6) {
-                for (int kt = k_start; kt < k_end; ++kt) {
+                int kt = k_start;
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
+                const int l16_6 = lane_id & 15;
+                const int hi_w6 = lane_id >> 4;
+                wmma_fv8_t wacc6_1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                for (; kt + 3 < k_end; kt += 4) {
+                    uint32_t a0, a1, a2, a3, c0, c1, c2, c3, e0, e1, e2, e3, f0, f1, f2, f3;
+                    dq8_mul1_6bit_vara_mma_a(tile_ptr,                     m6, a0, a1, a2, a3);
+                    dq8_mul1_6bit_vara_mma_a(tile_ptr + kt_stride_u32,     m6, c0, c1, c2, c3);
+                    dq8_mul1_6bit_vara_mma_a(tile_ptr + 2 * kt_stride_u32, m6, e0, e1, e2, e3);
+                    dq8_mul1_6bit_vara_mma_a(tile_ptr + 3 * kt_stride_u32, m6, f0, f1, f2, f3);
+                    mma_a_to_wmma_hv_lds_store(a0, a1, a2, a3, lane_id, wsmem.s_w[warp_id][0]);
+                    mma_a_to_wmma_hv_lds_store(c0, c1, c2, c3, lane_id, wsmem.s_w[warp_id][1]);
+                    mma_a_to_wmma_hv_lds_store(e0, e1, e2, e3, lane_id, wsmem.s_w[warp_id][2]);
+                    mma_a_to_wmma_hv_lds_store(f0, f1, f2, f3, lane_id, wsmem.s_w[warp_id][3]);
+                    const wmma_hv_t b0 = valid_w ? ld_wmma_hv(x_wptr,      hi_w6) : zero_hv;
+                    const wmma_hv_t b1 = valid_w ? ld_wmma_hv(x_wptr + 16, hi_w6) : zero_hv;
+                    const wmma_hv_t b2 = valid_w ? ld_wmma_hv(x_wptr + 32, hi_w6) : zero_hv;
+                    const wmma_hv_t b3 = valid_w ? ld_wmma_hv(x_wptr + 48, hi_w6) : zero_hv;
+                    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                    const wmma_hv_t ha0 = ld_wmma_hv(&wsmem.s_w[warp_id][0][l16_6][0], hi_w6);
+                    const wmma_hv_t ha1 = ld_wmma_hv(&wsmem.s_w[warp_id][1][l16_6][0], hi_w6);
+                    const wmma_hv_t ha2 = ld_wmma_hv(&wsmem.s_w[warp_id][2][l16_6][0], hi_w6);
+                    const wmma_hv_t ha3 = ld_wmma_hv(&wsmem.s_w[warp_id][3][l16_6][0], hi_w6);
+                    wacc    = wmma_f16_f32_16x16x16(ha0, b0, wacc);
+                    wacc6_1 = wmma_f16_f32_16x16x16(ha1, b1, wacc6_1);
+                    wacc    = wmma_f16_f32_16x16x16(ha2, b2, wacc);
+                    wacc6_1 = wmma_f16_f32_16x16x16(ha3, b3, wacc6_1);
+                    tile_ptr += 4 * kt_stride_u32;
+                    x_wptr   += 64;
+                }
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) wacc[j] += wacc6_1[j];
+#endif
+                for (; kt < k_end; ++kt) {
                     uint32_t a0, a1, a2, a3;
                     dq8_mul1_6bit_vara_mma_a(tile_ptr, m6, a0, a1, a2, a3);
 #if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
@@ -134,9 +168,10 @@ void exl3_transposed_mma_fast_kernel(
                 const uint32_t* tp_lane = tile_ptr + lane_id;
                 uint32_t p_lo = (k_start < k_end) ? __ldg(tp_lane) : 0u;
                 int kt = k_start;
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
                 const int l16 = lane_id & 15;
                 const int hi_w = lane_id >> 4;
+                wmma_fv8_t wacc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
                 for (; kt + 3 < k_end; kt += 4) {
                     const uint32_t p_1 = __ldg(tp_lane + 1 * kt_stride_u32);
                     const uint32_t p_2 = __ldg(tp_lane + 2 * kt_stride_u32);
@@ -156,14 +191,20 @@ void exl3_transposed_mma_fast_kernel(
                     const wmma_hv_t b2 = valid_w ? ld_wmma_hv(x_wptr + 32, hi_w) : zero_hv;
                     const wmma_hv_t b3 = valid_w ? ld_wmma_hv(x_wptr + 48, hi_w) : zero_hv;
                     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-                    wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&wsmem.s_w[warp_id][0][l16][0], hi_w), b0, wacc);
-                    wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&wsmem.s_w[warp_id][1][l16][0], hi_w), b1, wacc);
-                    wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&wsmem.s_w[warp_id][2][l16][0], hi_w), b2, wacc);
-                    wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&wsmem.s_w[warp_id][3][l16][0], hi_w), b3, wacc);
+                    const wmma_hv_t ha0 = ld_wmma_hv(&wsmem.s_w[warp_id][0][l16][0], hi_w);
+                    const wmma_hv_t ha1 = ld_wmma_hv(&wsmem.s_w[warp_id][1][l16][0], hi_w);
+                    const wmma_hv_t ha2 = ld_wmma_hv(&wsmem.s_w[warp_id][2][l16][0], hi_w);
+                    const wmma_hv_t ha3 = ld_wmma_hv(&wsmem.s_w[warp_id][3][l16][0], hi_w);
+                    wacc  = wmma_f16_f32_16x16x16(ha0, b0, wacc);
+                    wacc1 = wmma_f16_f32_16x16x16(ha1, b1, wacc1);
+                    wacc  = wmma_f16_f32_16x16x16(ha2, b2, wacc);
+                    wacc1 = wmma_f16_f32_16x16x16(ha3, b3, wacc1);
                     tp_lane += 4 * kt_stride_u32;
                     x_wptr  += 64;
                     p_lo     = p_4;
                 }
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) wacc[j] += wacc1[j];
 #endif
                 for (; kt < k_end; ++kt) {
                     const uint32_t p_next = (kt + 1 < k_end) ? __ldg(tp_lane + kt_stride_u32) : 0u;
@@ -184,7 +225,7 @@ void exl3_transposed_mma_fast_kernel(
                 for (int kt = k_start; kt < k_end; ++kt) {
                     uint32_t a0, a1, a2, a3;
                     dq8_mul1_kbit_ldg_mma_a<K_BITS>(tile_ptr, lane_id, a0, a1, a2, a3);
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
                     const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane_id, wsmem.s_w[warp_id][kt & 1]);
 #else
                     const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
@@ -563,7 +604,8 @@ static void launch_exl3_linear_decode_with_partials(
     // Small/medium N (512..8192): High-occupancy NW_CTA=4 (128 threads/CTA) Split-K partial buffer
     const int n_ctas = (n_tiles + 3) / 4; // 4 warps/CTA = 64 cols/CTA (avoids 16-blk/SM warp cap!)
     const int total_kt = w.in_features >> 4;
-    const int target_ctas = get_hip_splitk_target_ctas(328, 6);
+    const int target_ctas = (M > 1) ? get_hip_splitk_target_ctas(640, 10)
+                                    : get_hip_splitk_target_ctas(328, 6);
     int k_grid = 1;
     while (n_ctas * k_grid < target_ctas && k_grid < 16 && (total_kt / (k_grid * 2)) >= 4) {
         k_grid *= 2;
@@ -2036,7 +2078,8 @@ void launch_exl3_multi_linear_6bit(
     args.gdn_qkv_silu = spec.gdn_qkv_silu;
 
     const int total_kt = args.K >> 4;
-    const int target_multi_ctas = get_hip_splitk_target_ctas(576, 8);
+    const int target_multi_ctas = (M > 1) ? get_hip_splitk_target_ctas(768, 12)
+                                          : get_hip_splitk_target_ctas(576, 8);
     int k_grid = 1;
     while (cum_cta * k_grid < target_multi_ctas && k_grid < 8 && (total_kt / (k_grid * 2)) >= 16) {
         k_grid *= 2;
@@ -2123,7 +2166,7 @@ void exl3_multi_splitk_kbit_kernel(
 
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
     if constexpr (!M_EQ_1) {
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
         __shared__ uint32_t s_w[4][4][16][12];
 #endif
         const int wcol = lane_id & 15;
@@ -2136,9 +2179,10 @@ void exl3_multi_splitk_kbit_kernel(
             const uint32_t* tp_lane = tile_ptr + lane_id;
             uint32_t p_lo = (k_start < k_end) ? __ldg(tp_lane) : 0u;
             int kt = k_start;
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
             const int l16 = lane_id & 15;
             const int hi_w = lane_id >> 4;
+            wmma_fv8_t wacc1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             for (; kt + 3 < k_end; kt += 4) {
                 const uint32_t p_1 = __ldg(tp_lane + 1 * kt_stride_u32);
                 const uint32_t p_2 = __ldg(tp_lane + 2 * kt_stride_u32);
@@ -2158,20 +2202,26 @@ void exl3_multi_splitk_kbit_kernel(
                 const wmma_hv_t b2 = valid_w ? ld_wmma_hv(x_wptr + 32, hi_w) : zero_hv;
                 const wmma_hv_t b3 = valid_w ? ld_wmma_hv(x_wptr + 48, hi_w) : zero_hv;
                 asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-                wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&s_w[warp_id][0][l16][0], hi_w), b0, wacc);
-                wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&s_w[warp_id][1][l16][0], hi_w), b1, wacc);
-                wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&s_w[warp_id][2][l16][0], hi_w), b2, wacc);
-                wacc = wmma_f16_f32_16x16x16(ld_wmma_hv(&s_w[warp_id][3][l16][0], hi_w), b3, wacc);
+                const wmma_hv_t ha0 = ld_wmma_hv(&s_w[warp_id][0][l16][0], hi_w);
+                const wmma_hv_t ha1 = ld_wmma_hv(&s_w[warp_id][1][l16][0], hi_w);
+                const wmma_hv_t ha2 = ld_wmma_hv(&s_w[warp_id][2][l16][0], hi_w);
+                const wmma_hv_t ha3 = ld_wmma_hv(&s_w[warp_id][3][l16][0], hi_w);
+                wacc  = wmma_f16_f32_16x16x16(ha0, b0, wacc);
+                wacc1 = wmma_f16_f32_16x16x16(ha1, b1, wacc1);
+                wacc  = wmma_f16_f32_16x16x16(ha2, b2, wacc);
+                wacc1 = wmma_f16_f32_16x16x16(ha3, b3, wacc1);
                 tp_lane += 4 * kt_stride_u32;
                 x_wptr  += 64;
                 p_lo     = p_4;
             }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) wacc[j] += wacc1[j];
 #endif
             for (; kt < k_end; ++kt) {
                 const uint32_t p_next = (kt + 1 < k_end) ? __ldg(tp_lane + kt_stride_u32) : 0u;
                 uint32_t a0, a1, a2, a3;
                 dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
                 const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane_id, s_w[warp_id][kt & 1]);
 #else
                 const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
@@ -2186,7 +2236,7 @@ void exl3_multi_splitk_kbit_kernel(
             for (int kt = k_start; kt < k_end; ++kt) {
                 uint32_t a0, a1, a2, a3;
                 dq8_mul1_kbit_ldg_mma_a<K_BITS>(tile_ptr, lane_id, a0, a1, a2, a3);
-#if defined(NEFON_HIP_WMMA_GFX11)
+#if defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12)
                 const wmma_hv_t a_hv = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane_id, s_w[warp_id][kt & 1]);
 #else
                 const wmma_hv_t a_hv = mma_a_to_wmma_hv(a0, a1, a2, a3, lane_id);
@@ -2208,6 +2258,53 @@ void exl3_multi_splitk_kbit_kernel(
 #endif
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+    // M=1 fast path: use the native dot2 accumulation (same layout as the
+    // single-projection transposed MMA kernel) instead of emulating the
+    // m16n8k16 fragment math with 32 shfl + 32 dot2 per tile.  This is the
+    // hot path for Muse-Glimmer QKV/gate and FFN gate/up decode (67% of all
+    // weights), where the emulated MMA path is ~4x slower on RDNA3/4.
+    if constexpr (M_EQ_1) {
+        if constexpr (K_BITS == 4) {
+            const uint32_t* tp_lane = tile_ptr + lane_id;
+            for (int kt = k_start; kt < k_end; ++kt) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_4bit_reg_mma_a(__ldg(tp_lane), lane_id, a0, a1, a2, a3);
+                const uint32_t b0 = __ldg(x_ptr0);
+                const uint32_t b1 = __ldg(x_ptr0 + 4);
+                d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+                d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+                tp_lane += kt_stride_u32;
+                x_ptr0  += 8;
+            }
+        } else if constexpr (K_BITS == 5) {
+            const KbitLaneMeta<K_BITS> meta(lane_id);
+            for (int kt = k_start; kt < k_end; ++kt) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_kbit_reg_mma_a<K_BITS>(tile_ptr, meta, a0, a1, a2, a3);
+                const uint32_t b0 = __ldg(x_ptr0);
+                const uint32_t b1 = __ldg(x_ptr0 + 4);
+                d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+                d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+                tile_ptr += kt_stride_u32;
+                x_ptr0   += 8;
+            }
+        } else {
+            for (int kt = k_start; kt < k_end; ++kt) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_kbit_ldg_mma_a<K_BITS>(tile_ptr, lane_id, a0, a1, a2, a3);
+                const uint32_t b0 = __ldg(x_ptr0);
+                const uint32_t b1 = __ldg(x_ptr0 + 4);
+                d0 = dot2_f16_acc(a0, b0, dot2_f16_acc(a2, b1, d0));
+                d2 = dot2_f16_acc(a1, b0, dot2_f16_acc(a3, b1, d2));
+                tile_ptr += kt_stride_u32;
+                x_ptr0   += 8;
+            }
+        }
+        d0 += __shfl_xor(d0, 1, 32); d0 += __shfl_xor(d0, 2, 32);
+        d2 += __shfl_xor(d2, 1, 32); d2 += __shfl_xor(d2, 2, 32);
+    } else
+#endif
     if constexpr (K_BITS == 4) {
         const uint32_t* tp_lane = tile_ptr + lane_id;
         for (int kt = k_start; kt < k_end; ++kt) {
@@ -2294,7 +2391,8 @@ void launch_exl3_multi_linear_kbit(
     args.fuse_silu_mul_out = (spec.count == 2 && args.out_n[0] == args.out_n[1]) ? spec.fuse_silu_mul_out : nullptr;
 
     const int total_kt = args.K >> 4;
-    const int target_multi_ctas = get_hip_splitk_target_ctas(576, 8);
+    const int target_multi_ctas = (M > 1) ? get_hip_splitk_target_ctas(768, 12)
+                                          : get_hip_splitk_target_ctas(576, 8);
     int k_grid = 1;
     while (cum_cta * k_grid < target_multi_ctas && k_grid < 8 && (total_kt / (k_grid * 2)) >= 16) k_grid *= 2;
 

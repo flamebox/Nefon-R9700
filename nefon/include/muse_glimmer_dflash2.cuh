@@ -71,6 +71,7 @@ private:
 
     QuantWeight upload_tensor(const std::string& name, int rows, int cols);
     float* upload_f32(const std::string& name, size_t expected_elems);
+    void linear(const QuantWeight& w, const float* x, float* y, int M, cudaStream_t stream);
 
     GgufLoader gguf_;
     StaticGpuArena arena_;
@@ -131,6 +132,22 @@ private:
     float* d_x_sum_      = nullptr; // [16, max(H, QD, FF)/32]
     float* d_y_scale_    = nullptr; // [16, FF/32]
     float* d_y_sum_      = nullptr; // [16, FF/32]
+    float* d_proj_partials_ = nullptr; // gfx12 Q4_K WMMA split-K partials
+    __half* d_x_f16_        = nullptr; // gfx12 Q4_K WMMA FP16 activation scratch
+
+    // DFlash-2 candidate selector (bilinear lattice walk over top-16 candidates)
+    QuantWeight sel_hidden_;
+    const uint16_t* h_sel_pred_ = nullptr; // [vocab, 256] BF16 mmap rows
+    const uint16_t* h_sel_succ_ = nullptr; // [vocab, 256] BF16 mmap rows
+    int sel_rank_ = 256;
+    int sel_top_k_ = 16;
+    int sel_vocab_ = 0;
+    bool selector_ready_ = false;
+    float* d_sel_h_ = nullptr;             // [B-1, 256]
+    int32_t* d_cand_ids_ = nullptr;        // [B-1, 16]
+    float* d_cand_vals_ = nullptr;         // [B-1, 16]
+    int32_t* d_topk_blk_ids_ = nullptr;    // [B-1, 64, 16]
+    float* d_topk_blk_vals_ = nullptr;     // [B-1, 64, 16]
 
     size_t w_bf16_elems_     = 0;
     __nv_bfloat16* d_x_bf16_ = nullptr;

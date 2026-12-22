@@ -69,15 +69,35 @@ void parse_gen_params_common(const nlohmann::json& body, MuseGlimmerGenParams& p
     }
 }
 
+int answer_reserve_tokens(int max_tokens) {
+    if (max_tokens <= 256) return 0;
+    const int quarter = max_tokens / 4;
+    const int reserve = std::min(std::max(512, quarter), max_tokens / 2);
+    return std::max(0, std::min(reserve, max_tokens - 64));
+}
+
 int resolve_think_budget(const nlohmann::json& body, const ServerConfig& cfg, const std::string& effort, int max_tokens) {
+    const bool tb_explicit = body.contains("thinking_budget") || body.contains("think_budget");
     int tb = body.value("thinking_budget", body.value("think_budget", cfg.think_budget));
+    const int reserve = answer_reserve_tokens(max_tokens);
     if (tb <= 0 && cfg.think_budget_from_effort) {
         if (effort == "low") tb = std::max(64, std::min(256, max_tokens / 2));
         else if (effort == "medium") tb = std::max(128, std::min(1024, max_tokens / 2));
-        else if (effort == "high") tb = std::min(4096, max_tokens);
+        else if (effort == "high") tb = std::max(64, std::min(4096, max_tokens - reserve));
+        else if (effort == "xhigh") tb = std::max(64, max_tokens - reserve);
     }
     if (tb < 0 && cfg.think_budget_ratio > 0.0f && max_tokens > 0) {
         tb = std::max(64, static_cast<int>(static_cast<float>(max_tokens) * cfg.think_budget_ratio));
+    }
+    // Default safety net: if the model is still in its reasoning channel at the
+    // token limit, it would return an empty final answer (finish_reason=length).
+    // Reserve room for the answer and force the to=user transition first.
+    if (tb <= 0 && !tb_explicit && !cfg.think_budget_from_effort &&
+        cfg.think_budget_ratio <= 0.0f && max_tokens > 256) {
+        tb = std::max(64, max_tokens - reserve);
+    }
+    if (tb > 0 && tb >= max_tokens) {
+        tb = std::max(0, max_tokens - reserve);
     }
     return tb;
 }
@@ -1435,12 +1455,13 @@ void MuseGlimmerHttpServer::run() {
         const std::string effort = resolve_reasoning_effort(body);
 
         MuseGlimmerGenParams params;
+        params.max_tokens = cfg_.default_max_tokens;
         if (body.contains("max_completion_tokens") && body["max_completion_tokens"].is_number_integer()) {
             params.max_tokens = body["max_completion_tokens"].get<int>();
         } else if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
             params.max_tokens = body["max_tokens"].get<int>();
         }
-        params.max_tokens = std::clamp(params.max_tokens, 1, 65536);
+        params.max_tokens = std::clamp(params.max_tokens, 1, cfg_.cap_max_tokens);
         params.think_budget = resolve_think_budget(body, cfg_, effort, params.max_tokens);
         parse_gen_params_common(body, params);
         params.stop_sequences = parse_stop_sequences(body, "stop");
@@ -1715,7 +1736,7 @@ void MuseGlimmerHttpServer::run() {
         const std::string effort = resolve_reasoning_effort(body);
 
         MuseGlimmerGenParams params;
-        params.max_tokens = std::clamp(body.value("max_tokens", 4096), 1, 65536);
+        params.max_tokens = std::clamp(body.value("max_tokens", cfg_.default_max_tokens), 1, cfg_.cap_max_tokens);
         params.think_budget = resolve_think_budget(body, cfg_, effort, params.max_tokens);
         params.temperature = body.value("temperature", 1.0f);
         params.top_p = body.value("top_p", 0.95f);
@@ -1911,7 +1932,7 @@ void MuseGlimmerHttpServer::run() {
             prompt_text = body["prompt"].get<std::string>();
         }
         MuseGlimmerGenParams params;
-        params.max_tokens = std::clamp(body.value("max_tokens", 256), 1, 65536);
+        params.max_tokens = std::clamp(body.value("max_tokens", 256), 1, cfg_.cap_max_tokens);
         parse_gen_params_common(body, params);
         params.stop_sequences = parse_stop_sequences(body, "stop");
 

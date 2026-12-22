@@ -9792,6 +9792,228 @@ bool launch_ggml_q4k_gate_up_silu_q8_in(
 }
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX12)
+namespace {
+using ggml_hv8_t = _Float16 __attribute__((ext_vector_type(8)));
+using ggml_fv8_t = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ ggml_hv8_t ggml_wmma_ld_hv8(const __half* p, int hi) {
+    const uint4 a = *reinterpret_cast<const uint4*>(reinterpret_cast<const _Float16*>(p) + hi * 8);
+    return __builtin_bit_cast(ggml_hv8_t, a);
+}
+__device__ __forceinline__ ggml_fv8_t ggml_wmma_f16_16x16x16(ggml_hv8_t a, ggml_hv8_t b, ggml_fv8_t c) {
+    ggml_fv8_t r = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+    asm volatile("" : "+v"(r));
+    return r;
+}
+
+// Vectorized 32-element Q4_K dequant for one 32-group from preloaded block regs.
+__device__ __forceinline__ void ggml_dequant_q4k_group_from_regs(
+    const uint4& hdr, const uint4& my_q, int ib, int b_g, __half* __restrict__ dst)
+{
+    const float d    = fp16_bits_to_f32(uint16_t(hdr.x & 0xFFFFu));
+    const float dmin = fp16_bits_to_f32(uint16_t(hdr.x >> 16));
+    uint32_t sc, mn;
+    if (ib < 4) {
+        const int sh = ib * 8;
+        sc = (hdr.y >> sh) & 63u;
+        mn = (hdr.z >> sh) & 63u;
+    } else {
+        const int sh = (ib - 4) * 8;
+        const uint32_t q_hi = (hdr.w >> sh) & 0xFFu;
+        const uint32_t q_lo = (hdr.y >> sh) & 0xFFu;
+        const uint32_t q_md = (hdr.z >> sh) & 0xFFu;
+        sc = (q_hi & 0xFu) | ((q_lo >> 6) << 4);
+        mn = ((q_hi >> 4) & 0xFu) | ((q_md >> 6) << 4);
+    }
+    const float ds = d * float(sc);
+    const float dm = dmin * float(mn);
+
+    uint4 other_q;
+    other_q.x = __shfl_xor_sync(0xFFFFFFFFu, my_q.x, 1);
+    other_q.y = __shfl_xor_sync(0xFFFFFFFFu, my_q.y, 1);
+    other_q.z = __shfl_xor_sync(0xFFFFFFFFu, my_q.z, 1);
+    other_q.w = __shfl_xor_sync(0xFFFFFFFFu, my_q.w, 1);
+    const uint4 q0 = (b_g == 0) ? my_q : other_q;
+    const uint4 q1 = (b_g == 0) ? other_q : my_q;
+    const int nib_shift = b_g * 4;
+
+    uint32_t h[16];
+    auto unpack4 = [&](uint32_t w, int base) {
+        const int b2 = base >> 1;
+        const __half2 p0 = __floats2half2_rn(
+            ds * float((w >> (0 + nib_shift)) & 0x0Fu) - dm,
+            ds * float((w >> (8 + nib_shift)) & 0x0Fu) - dm);
+        const __half2 p1 = __floats2half2_rn(
+            ds * float((w >> (16 + nib_shift)) & 0x0Fu) - dm,
+            ds * float((w >> (24 + nib_shift)) & 0x0Fu) - dm);
+        h[b2]     = *reinterpret_cast<const uint32_t*>(&p0);
+        h[b2 + 1] = *reinterpret_cast<const uint32_t*>(&p1);
+    };
+    unpack4(q0.x, 0);
+    unpack4(q0.y, 4);
+    unpack4(q0.z, 8);
+    unpack4(q0.w, 12);
+    unpack4(q1.x, 16);
+    unpack4(q1.y, 20);
+    unpack4(q1.z, 24);
+    unpack4(q1.w, 28);
+    uint32_t* out = reinterpret_cast<uint32_t*>(dst);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) out[i] = h[i];
+}
+
+__global__ __launch_bounds__(256)
+void ggml_f32_to_f16_cast_kernel(const float* __restrict__ src, __half* __restrict__ dst, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half_rn(src[i]);
+}
+
+// Q4_K GEMM for small M (<=16) on gfx12, warp-local (no __syncthreads):
+// each warp owns 16 output rows and its own 16x64 half staging tile in shared memory.
+// Weights are block-major [K/256][N][144B] so a warp's 16 output rows are contiguous.
+template <uint32_t TYPE>
+__global__ __launch_bounds__(128)
+void ggml_linear_wmma_gfx12_kernel(
+    const uint8_t* __restrict__ W,
+    const __half* __restrict__ X_f16,
+    float* __restrict__ Y_f32,
+    float* __restrict__ partials,
+    int M, int N, int K, size_t rbytes, int split_k)
+{
+    __shared__ __half s_B[4][16][64];
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int n_tile = int(blockIdx.x) * 4 + warp; // 16 output rows per warp
+    const int row0 = n_tile * 16;
+    if (row0 >= N) return;
+
+    const int s = int(blockIdx.y);
+    const int nb = K >> 8; // number of 256-K super-blocks
+    const int b0 = (s * nb) / split_k;
+    const int b1 = ((s + 1) * nb) / split_k;
+
+    // Lane pair (2r, 2r+1) handles row r of this warp's 16 rows, groups wg=0/1.
+    const int r = lane >> 1;
+    const int wg = lane & 1;
+    const int row_idx = row0 + r;
+    const bool w_valid = (row_idx < N);
+    (void)rbytes;
+    const __half* x_row = X_f16 + size_t(min(l16, M - 1)) * size_t(K);
+
+    ggml_fv8_t wacc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int b = b0; b < b1; ++b) {
+        const uint8_t* blk = W + (size_t(b) * size_t(N) + size_t(w_valid ? row_idx : 0)) * 144;
+        const uint4 hdr = w_valid ? *reinterpret_cast<const uint4*>(blk) : make_uint4(0, 0, 0, 0);
+        uint4 q_sub[4];
+        if (w_valid) {
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub)
+                q_sub[sub] = *reinterpret_cast<const uint4*>(blk + 16 + sub * 32 + wg * 16);
+        } else {
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) q_sub[sub] = make_uint4(0, 0, 0, 0);
+        }
+        #pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            if (w_valid) {
+                ggml_dequant_q4k_group_from_regs(hdr, q_sub[sub], sub * 2 + wg, wg, &s_B[warp][r][wg * 32]);
+            } else {
+                uint4* dst = reinterpret_cast<uint4*>(&s_B[warp][r][wg * 32]);
+                dst[0] = make_uint4(0, 0, 0, 0);
+                dst[1] = make_uint4(0, 0, 0, 0);
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            const int k0 = b * 256 + sub * 64;
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const ggml_hv8_t a = ggml_wmma_ld_hv8(&s_B[warp][l16][ks * 16], hi);
+                const ggml_hv8_t b_hv = ggml_wmma_ld_hv8(x_row + k0 + ks * 16, hi);
+                wacc = ggml_wmma_f16_16x16x16(a, b_hv, wacc);
+            }
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        }
+    }
+
+    if (l16 < M) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int n = row0 + 8 * hi + j;
+            if (n < N) {
+                if (split_k == 1) {
+                    Y_f32[size_t(l16) * size_t(N) + size_t(n)] = wacc[j];
+                } else {
+                    partials[(size_t(s) * size_t(M) + size_t(l16)) * size_t(N) + size_t(n)] = wacc[j];
+                }
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void ggml_q4k_splitk_reduce_kernel(
+    const float* __restrict__ partials, float* __restrict__ y,
+    int M, int N, int split_k)
+{
+    const size_t total = size_t(M) * size_t(N);
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int m = int(idx / size_t(N));
+    const int n = int(idx - size_t(m) * size_t(N));
+    float acc = 0.0f;
+    for (int s = 0; s < split_k; ++s) {
+        acc += partials[(size_t(s) * size_t(M) + size_t(m)) * size_t(N) + size_t(n)];
+    }
+    y[idx] = acc;
+}
+} // namespace
+#endif
+
+bool launch_ggml_q4k_linear_f16_gfx12(
+    const void* W_dev, const float* x_f32, float* y_f32,
+    int M, int N, int K, cudaStream_t stream,
+    float* partials, size_t partials_elems, __half* x_f16_buf, size_t x_f16_elems)
+{
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX12)
+    if (M <= 0 || M > 16 || N <= 0 || (K & 255) != 0) return false;
+    if (x_f16_buf == nullptr || size_t(M) * size_t(K) > x_f16_elems) return false;
+    const size_t xe = size_t(M) * size_t(K);
+    ggml_f32_to_f16_cast_kernel<<<int((xe + 255) / 256), 256, 0, stream>>>(x_f32, x_f16_buf, xe);
+    const size_t rb = row_bytes(uint32_t(GgmlType::Q4_K), K);
+    const int grid_n = (N + 63) / 64;
+    const int nb = K >> 8;
+    int split = 1;
+    const int target_ctas = 512;
+    while (grid_n * split < target_ctas && split < 32 && split < nb &&
+           size_t(split * 2) * size_t(M) * size_t(N) <= partials_elems && partials != nullptr) {
+        split *= 2;
+    }
+    if (split > 1 && (partials == nullptr || size_t(split) * size_t(M) * size_t(N) > partials_elems)) {
+        split = 1;
+    }
+    dim3 grid(grid_n, split);
+    ggml_linear_wmma_gfx12_kernel<uint32_t(GgmlType::Q4_K)><<<grid, 128, 0, stream>>>(
+        static_cast<const uint8_t*>(W_dev), x_f16_buf, y_f32, partials, M, N, K, rb, split);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    if (split > 1) {
+        const size_t total = size_t(M) * size_t(N);
+        const int blocks = int((total + 255) / 256);
+        ggml_q4k_splitk_reduce_kernel<<<blocks, 256, 0, stream>>>(partials, y_f32, M, N, split);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+    }
+    (void)x_f32; (void)x_f16_buf;
+    return true;
+#else
+    (void)W_dev; (void)x_f32; (void)y_f32; (void)M; (void)N; (void)K; (void)stream;
+    (void)partials; (void)partials_elems; (void)x_f16_buf; (void)x_f16_elems;
+    return false;
+#endif
+}
+
 bool has_fused_moe_wmma() {
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
     return true;

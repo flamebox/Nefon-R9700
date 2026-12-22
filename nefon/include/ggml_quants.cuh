@@ -180,6 +180,14 @@ bool launch_ggml_q4k_gate_up_silu_wmma_bf16(
     int M, int N, int K,
     cudaStream_t stream);
 
+// gfx12 (RDNA4) Q4_K FP16-WMMA linear for small M (<=16). Weights must be
+// block-major repacked [K/256][N][144B]; returns false on other backends/shapes.
+bool launch_ggml_q4k_linear_f16_gfx12(
+    const void* W_dev, const float* x_f32, float* y_f32,
+    int M, int N, int K, cudaStream_t stream,
+    float* partials = nullptr, size_t partials_elems = 0,
+    __half* x_f16_buf = nullptr, size_t x_f16_elems = 0);
+
 // Pre-quantized Q8_32 W4A8 BM<=16 launchers (gfx1100; returns false on unsupported shapes/backends).
 bool launch_ggml_q4k_linear_q8_in(
     const void* W_dev,

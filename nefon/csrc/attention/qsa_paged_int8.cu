@@ -190,8 +190,11 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
 
     kvarn_mode = mode;
     static constexpr int MAX_LAZY_BLOCKS = 655360; // covers up to 2.62M tokens across VRAM + Tier-2!
+    // NOTE: `idx_raw_replay` is sized by MAX_VERIFY_TOK (not a fixed 8), so the budget
+    // MUST use the same constant or the last slice runs past the end of the arena
+    // allocation and the first cudaMemset on it fails with "invalid argument".
     const size_t raw_tail_bytes = align_up(10ULL * 4 * IDX_DIM * sizeof(half), 256) * 2
-                                + align_up(10ULL * 8 * IDX_DIM * sizeof(half), 256);
+                                + align_up(10ULL * DualSlotRecurrentState::MAX_VERIFY_TOK * IDX_DIM * sizeof(half), 256);
     const size_t lazy_meta_bytes = align_up(MAX_LAZY_BLOCKS * sizeof(uint8_t), 256)
                                  + align_up(MAX_LAZY_BLOCKS * sizeof(uint32_t), 256)
                                  + 256;
@@ -218,9 +221,13 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
         seq_len         = 0;
 
         uint8_t* p = static_cast<uint8_t*>(base);
+        uint8_t* const pool_end = static_cast<uint8_t*>(base) + rem_bytes;
         auto slice = [&](size_t bytes) -> void* {
             void* out = p;
             p += align_up(bytes, 256);
+            if (p > pool_end) {
+                throw std::runtime_error("QsaPagedKvCache: KV pool slice overflow (budget mismatch)");
+            }
             return out;
         };
 
@@ -264,9 +271,13 @@ void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena, kvarn::KV
     seq_len    = 0;
 
     uint8_t* p = static_cast<uint8_t*>(base);
+    uint8_t* const pool_end = static_cast<uint8_t*>(base) + rem_bytes;
     auto slice = [&](size_t bytes) -> void* {
         void* out = p;
         p += align_up(bytes, 256);
+        if (p > pool_end) {
+            throw std::runtime_error("QsaPagedKvCache: KV pool slice overflow (budget mismatch)");
+        }
         return out;
     };
 

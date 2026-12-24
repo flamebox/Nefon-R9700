@@ -188,6 +188,24 @@ bool launch_ggml_q4k_linear_f16_gfx12(
     float* partials = nullptr, size_t partials_elems = 0,
     __half* x_f16_buf = nullptr, size_t x_f16_elems = 0);
 
+// gfx12 (RDNA4) fused Q4_K Gate+Up+SiLU FP16-WMMA GEMM for small M (<=16):
+// y_f32[M, N] = silu(x @ W_gate^T) * (x @ W_up^T). Both weights must be
+// block-major repacked [K/256][N][144B]. Returns false on unsupported shapes/backends.
+bool launch_ggml_q4k_gate_up_silu_f16_gfx12(
+    const void* W_gate_dev, const void* W_up_dev,
+    const float* x_f32, float* y_f32,
+    int M, int N, int K, cudaStream_t stream,
+    float* partials = nullptr, size_t partials_elems = 0,
+    __half* x_f16_buf = nullptr, size_t x_f16_elems = 0);
+
+// gfx12 (RDNA4) BF16-WMMA linear for small M (<=16): y_f32[M, N] = x @ W_bf16[N, K]^T.
+// W must be row-major BF16. Returns false on unsupported shapes/backends.
+bool launch_ggml_linear_bf16_gfx12(
+    const void* W_dev, const float* x_f32, float* y_f32,
+    int M, int N, int K, cudaStream_t stream,
+    float* partials = nullptr, size_t partials_elems = 0,
+    __nv_bfloat16* x_bf16_buf = nullptr, size_t x_bf16_elems = 0);
+
 // Pre-quantized Q8_32 W4A8 BM<=16 launchers (gfx1100; returns false on unsupported shapes/backends).
 bool launch_ggml_q4k_linear_q8_in(
     const void* W_dev,

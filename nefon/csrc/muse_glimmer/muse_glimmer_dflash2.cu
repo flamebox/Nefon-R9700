@@ -1,4 +1,5 @@
 #include "muse_glimmer_dflash2.cuh"
+#include "spec_residual.hpp"
 #include "ggml_quants.cuh"
 #include "muse_glimmer_kernels.cuh"
 
@@ -417,6 +418,14 @@ void MuseGlimmerDFlash2::linear(const QuantWeight& w, const float* x, float* y, 
         }
         if (ok) return;
     }
+    if (df2_gfx12_q4k_enabled() &&
+        w.type == uint32_t(GgmlType::BF16) && M >= 1 && M <= 16 &&
+        w.rows > 0 && w.cols > 0 && (w.cols & 63) == 0 &&
+        std::getenv("NEFON_NO_DF2_GFX12_BF16") == nullptr) {
+        if (ggml_q::launch_ggml_linear_bf16_gfx12(
+                w.ptr, x, y, M, w.rows, w.cols, stream,
+                d_proj_partials_, 2000000, d_x_bf16_, x_bf16_elems_)) return;
+    }
     ggml_q::launch_ggml_linear(w.type, w.ptr, x, y, M, w.rows, w.cols,
                                d_x_bf16_, d_w_bf16_, w_bf16_elems_, d_y_bf16_,
                                target_->cublas(), stream);
@@ -600,6 +609,7 @@ void MuseGlimmerDFlash2::init(const std::string& gguf_path, MuseGlimmerEngine& t
     d_topk_blk_vals_ = arena_.alloc_typed<float>(size_t(B) * 64ULL * 16ULL, "df2_tk1_v", 256);
 
     d_x_bf16_    = arena_.alloc_typed<__nv_bfloat16>(size_t(max_tap_m) * size_t(max_act), "df2_xbf16", 256);
+    x_bf16_elems_ = size_t(max_tap_m) * size_t(max_act);
     d_y_bf16_    = arena_.alloc_typed<__nv_bfloat16>(size_t(max_tap_m) * size_t(max_act), "df2_ybf16", 256);
     d_w_bf16_    = arena_.alloc_typed<__nv_bfloat16>(w_bf16_elems_, "df2_wbf16", 256);
 
@@ -767,7 +777,9 @@ void MuseGlimmerDFlash2::accept_context(int past_len, int M_acc, const float* d_
     ctx_pos_ = past_len + M_acc;
 }
 
-void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override, int64_t* out_top2_01) {
+void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override, int64_t* out_top2_01,
+                                     int32_t* out_dq_ids, float* out_dq_scores, bool sample_drafts, uint64_t* rng_state,
+                                     int32_t* out_all_ids, float* out_all_scores) {
     out_block[0] = anchor_tok;
     cudaStream_t stream = target_->stream();
     cublasHandle_t cublas = target_->cublas();
@@ -793,6 +805,15 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
             HF_CUDA_CHECK(cudaMemcpyAsync(h_cids, d_cand_ids_, size_t(nrow) * 16ULL * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
             HF_CUDA_CHECK(cudaMemcpyAsync(h_cvals, d_cand_vals_, size_t(nrow) * 16ULL * sizeof(float), cudaMemcpyDeviceToHost, stream));
             HF_CUDA_CHECK(cudaMemcpyAsync(h_hp, d_sel_h_, size_t(nrow) * 256ULL * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            const bool want_wide = (out_all_ids != nullptr && out_all_scores != nullptr);
+            std::vector<int32_t> h_blk_ids;
+            std::vector<float> h_blk_vals;
+            if (want_wide) {
+                h_blk_ids.resize(size_t(nrow) * size_t(kDraftWide));
+                h_blk_vals.resize(size_t(nrow) * size_t(kDraftWide));
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_blk_ids.data(), d_topk_blk_ids_, size_t(nrow) * size_t(kDraftWide) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_blk_vals.data(), d_topk_blk_vals_, size_t(nrow) * size_t(kDraftWide) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            }
             HF_CUDA_CHECK(cudaStreamSynchronize(stream));
 
             // Bilinear lattice walk: score(e,c)=unary + <pred[prev]*hp[e], succ[cand]>
@@ -800,6 +821,12 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
             float unary_mul = (cfg_ls > 0.0f) ? (1.0f / cfg_ls) : 1.0f;
             if (const char* um = std::getenv("NEFON_DF2_SEL_UNARY_MUL")) {
                 unary_mul = static_cast<float>(std::atof(um));
+            }
+            if (want_wide) {
+                for (size_t i = 0; i < h_blk_ids.size(); ++i) {
+                    out_all_ids[i] = h_blk_ids[i];
+                    out_all_scores[i] = h_blk_vals[i] * unary_mul;
+                }
             }
             int64_t prev = anchor_tok;
             int64_t best_r0 = h_cids[0], alt_r0 = h_cids[1];
@@ -810,6 +837,8 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
                 int alt_c = -1;
                 float best_sc = -1e30f;
                 float alt_sc = -1e30f;
+                float scores[16];
+                for (int c = 0; c < 16; ++c) scores[c] = h_cvals[e * 16 + c] * unary_mul;
                 if (h_sel_pred_ && h_sel_succ_ && prev >= 0 && prev < sel_vocab_) {
                     float pred_mul[256];
                     const uint16_t* prow = h_sel_pred_ + size_t(prev) * 256ULL;
@@ -818,7 +847,7 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
                         pred_mul[r] = host_bf16_bits_to_f32(prow[r]) * hp[r];
                     }
                     for (int c = 0; c < 16; ++c) {
-                        float sc = h_cvals[e * 16 + c] * unary_mul;
+                        float sc = scores[c];
                         const int cid = h_cids[e * 16 + c];
                         if (cid >= 0 && cid < sel_vocab_) {
                             const uint16_t* srow = h_sel_succ_ + size_t(cid) * 256ULL;
@@ -828,6 +857,7 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
                             }
                             sc += dot;
                         }
+                        scores[c] = sc;
                         if (sc > best_sc) {
                             alt_sc = best_sc; alt_c = best_c;
                             best_sc = sc; best_c = c;
@@ -836,7 +866,45 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
                         }
                     }
                 }
-                const int64_t tok = h_cids[e * 16 + best_c];
+                if (sample_drafts) {
+                    // Q temperature for the residual/draft distribution (radiance
+                    // uses q_temp=0.6 on its DFlash2 selector edge scores).
+                    float qtemp = 0.6f;
+                    if (const char* qt = std::getenv("NEFON_DF2_Q_TEMP")) {
+                        const float v = static_cast<float>(std::atof(qt));
+                        if (v > 0.0f) qtemp = v;
+                    }
+                    if (qtemp != 1.0f) {
+                        for (int c = 0; c < 16; ++c) scores[c] *= 1.0f / qtemp;
+                    }
+                }
+                if (out_dq_ids != nullptr || out_dq_scores != nullptr) {
+                    for (int c = 0; c < 16; ++c) {
+                        if (out_dq_ids != nullptr) out_dq_ids[size_t(e) * 16ULL + size_t(c)] = h_cids[e * 16 + c];
+                        if (out_dq_scores != nullptr) out_dq_scores[size_t(e) * 16ULL + size_t(c)] = scores[c];
+                    }
+                }
+                int pick_c = best_c;
+                if (sample_drafts && rng_state != nullptr) {
+                    // Draw from softmax(scores, T=1): the proposal Q that
+                    // the residual acceptance test divides by.
+                    float smax = scores[0];
+                    for (int c = 1; c < 16; ++c) smax = std::max(smax, scores[c]);
+                    double sw = 0.0;
+                    float w[16];
+                    for (int c = 0; c < 16; ++c) {
+                        w[c] = static_cast<float>(std::exp(static_cast<double>(scores[c] - smax)));
+                        sw += w[c];
+                    }
+                    const double u = hf::spec_residual::next_uniform(*rng_state) * sw;
+                    double acc = 0.0;
+                    pick_c = 15;
+                    for (int c = 0; c < 16; ++c) {
+                        acc += w[c];
+                        if (u < acc) { pick_c = c; break; }
+                    }
+                }
+                const int64_t tok = h_cids[e * 16 + pick_c];
                 out_block[e + 1] = tok;
                 if (e == 0) {
                     best_r0 = tok;
@@ -852,6 +920,59 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
                 out_top2_01[1] = alt_r0;
                 out_top2_01[2] = best_r1;
                 out_top2_01[3] = alt_r1;
+            }
+        } else if (target_->is_exl3() && (out_dq_ids != nullptr || out_dq_scores != nullptr || sample_drafts ||
+                                          (out_all_ids != nullptr && out_all_scores != nullptr))) {
+            // EXL3 top-16 candidate plane (d_cand_* filled by
+            // launch_mg_topk16_rows_f16 in the capture body below).
+            int32_t h_cids[16 * 16] = {};
+            float h_cvals[16 * 16] = {};
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_cids, d_cand_ids_, size_t(nrow) * 16ULL * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_cvals, d_cand_vals_, size_t(nrow) * 16ULL * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            const bool want_wide = (out_all_ids != nullptr && out_all_scores != nullptr);
+            std::vector<int32_t> h_blk_ids;
+            std::vector<float> h_blk_vals;
+            if (want_wide) {
+                h_blk_ids.resize(size_t(nrow) * size_t(kDraftWide));
+                h_blk_vals.resize(size_t(nrow) * size_t(kDraftWide));
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_blk_ids.data(), d_topk_blk_ids_, size_t(nrow) * size_t(kDraftWide) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_blk_vals.data(), d_topk_blk_vals_, size_t(nrow) * size_t(kDraftWide) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            }
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            const float cfg_ls = target_->config().logit_scale;
+            const float unary_mul = (cfg_ls > 0.0f) ? (1.0f / cfg_ls) : 1.0f;
+            if (want_wide) {
+                for (size_t i = 0; i < h_blk_ids.size(); ++i) {
+                    out_all_ids[i] = h_blk_ids[i];
+                    out_all_scores[i] = h_blk_vals[i] * unary_mul;
+                }
+            }
+            for (int e = 0; e < nrow; ++e) {
+                if (out_dq_ids != nullptr || out_dq_scores != nullptr) {
+                    for (int c = 0; c < 16; ++c) {
+                        if (out_dq_ids != nullptr) out_dq_ids[size_t(e) * 16ULL + size_t(c)] = h_cids[e * 16 + c];
+                        if (out_dq_scores != nullptr) out_dq_scores[size_t(e) * 16ULL + size_t(c)] = h_cvals[e * 16 + c];
+                    }
+                }
+                int pick = 0;
+                if (sample_drafts && rng_state != nullptr) {
+                    float smax = h_cvals[e * 16];
+                    for (int c = 1; c < 16; ++c) smax = std::max(smax, h_cvals[e * 16 + c]);
+                    double sw = 0.0;
+                    float w[16];
+                    for (int c = 0; c < 16; ++c) {
+                        w[c] = static_cast<float>(std::exp(static_cast<double>(h_cvals[e * 16 + c] - smax)));
+                        sw += w[c];
+                    }
+                    const double u = hf::spec_residual::next_uniform(*rng_state) * sw;
+                    double acc = 0.0;
+                    pick = 15;
+                    for (int c = 0; c < 16; ++c) {
+                        acc += w[c];
+                        if (u < acc) { pick = c; break; }
+                    }
+                }
+                out_block[e + 1] = h_cids[e * 16 + pick];
             }
         } else {
             int32_t h_arg[32] = {};
@@ -1023,10 +1144,26 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
                 linear(lw.ffn_down, d_ffn_gate_, d_res_, B, stream);
             }
         } else {
-            linear(lw.ffn_gate, d_conv_, d_ffn_gate_, B, stream);
-            linear(lw.ffn_up, d_conv_, d_ffn_up_, B, stream);
-            launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(B) * size_t(FF), stream);
-            linear(lw.ffn_down, d_ffn_gate_, d_res_, B, stream);
+            bool gus_ok = false;
+            if (df2_gfx12_q4k_enabled() &&
+                lw.ffn_gate.type == 12 && lw.ffn_up.type == 12 &&
+                !lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16 &&
+                lw.ffn_gate.rows == lw.ffn_up.rows && lw.ffn_gate.cols == lw.ffn_up.cols &&
+                std::getenv("NEFON_NO_DF2_GFX12_GU_SILU") == nullptr) {
+                const int max_act_gu = std::max({5 * H, QD, FF});
+                gus_ok = ggml_q::launch_ggml_q4k_gate_up_silu_f16_gfx12(
+                    lw.ffn_gate.ptr, lw.ffn_up.ptr, d_conv_, d_ffn_gate_,
+                    B, FF, H, stream,
+                    d_proj_partials_, 2000000, d_x_f16_, size_t(16) * size_t(max_act_gu));
+            }
+            if (gus_ok) {
+                linear(lw.ffn_down, d_ffn_gate_, d_res_, B, stream);
+            } else {
+                linear(lw.ffn_gate, d_conv_, d_ffn_gate_, B, stream);
+                linear(lw.ffn_up, d_conv_, d_ffn_up_, B, stream);
+                launch_mg_silu_mul(d_ffn_gate_, d_ffn_up_, size_t(B) * size_t(FF), stream);
+                linear(lw.ffn_down, d_ffn_gate_, d_res_, B, stream);
+            }
         }
         mg_df2_conv_post_add_kernel<<<B, 256, 0, stream>>>(d_res_, d_dyn_, lw.ffn_conv_base, d_x_, B, H, conv_group_);
     }
@@ -1068,7 +1205,12 @@ void MuseGlimmerDFlash2::draft_block(int64_t anchor_tok, int past_len, int64_t* 
                                       d_cand_ids_, d_cand_vals_, d_topk_blk_ids_, d_topk_blk_vals_,
                                       stream, target_->logits_stride());
         } else {
-            launch_mg_argmax_rows_f16(reinterpret_cast<const __half*>(d_logits_), B - 1, V, d_argmax_, stream, target_->logits_stride());
+            // Always fill the top-16 candidate plane here too: the
+            // residual-acceptance path exports it as the draft proposal Q.
+            // One extra cheap kernel per draft step, graph-capture safe.
+            launch_mg_topk16_rows_f16(reinterpret_cast<const __half*>(d_logits_), B - 1, V, d_argmax_,
+                                      d_cand_ids_, d_cand_vals_, d_topk_blk_ids_, d_topk_blk_vals_,
+                                      stream, target_->logits_stride());
             launch_mg_top2_rows_f16(reinterpret_cast<const __half*>(d_logits_), std::min(2, B - 1), V, d_top2_, stream, target_->logits_stride());
         }
     } else {

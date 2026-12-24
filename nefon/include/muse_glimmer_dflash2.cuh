@@ -37,7 +37,35 @@ public:
     // Draft `block_size_ - 1` (15) tokens after `anchor_tok` at `past_len`.
     // Writes `[anchor_tok, d1, ..., d15]` into `out_block` (`block_size_` elements).
     // If `mtp1_override >= 0`, `out_block[1]` is overridden with `mtp1_override`.
-    void draft_block(int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override = -1, int64_t* out_top2_01 = nullptr);
+    //
+    // Optional draft-distribution export (speculative-sampling contract, see
+    // spec_residual.hpp): when `out_dq_ids`/`out_dq_scores` are non-null,
+    // writes the per-row top-16 candidate ids and scores (selector score =
+    // unary-scaled logit + bilinear dot, or raw draft logits on the
+    // non-selector EXL3 path) for rows 0..B-2. When `sample_drafts` is true
+    // (requires `rng_state`), each row's token is DRAWN from
+    // softmax(scores, T=1) instead of taking the argmax, so the exported
+    // scores define the proposal distribution Q used by the residual
+    // acceptance test. Default (argmax) behavior is unchanged.
+    //
+    // Extended-plane export: when `out_all_ids`/`out_all_scores` are non-null,
+    // writes the full raw draft candidate plane `(B-1) * 1024` entries (64
+    // vocab-slice top-16 blocks from the draft lm_head, scaled to the same
+    // logit units as the target's candidate logits). Used as a wider Q
+    // support when kDraftPlaneWide is enabled.
+    static constexpr int kDraftBlk = 64;
+    static constexpr int kDraftPerBlk = 16;
+    static constexpr int kDraftWide = kDraftBlk * kDraftPerBlk;
+
+    void draft_block(int64_t anchor_tok, int past_len, int64_t* out_block, int64_t mtp1_override = -1, int64_t* out_top2_01 = nullptr,
+                     int32_t* out_dq_ids = nullptr, float* out_dq_scores = nullptr,
+                     bool sample_drafts = false, uint64_t* rng_state = nullptr,
+                     int32_t* out_all_ids = nullptr, float* out_all_scores = nullptr);
+
+    // True when the draft distribution can be exported (selector path or
+    // EXL3 top-16 candidate kernel). The residual acceptance path must not
+    // be enabled when this is false.
+    bool draft_probs_supported() const { return selector_ready_ || (target_ != nullptr && target_->is_exl3()); }
 
     bool is_initialized() const { return initialized_; }
     int block_size() const { return block_size_; }
@@ -150,6 +178,7 @@ private:
     float* d_topk_blk_vals_ = nullptr;     // [B-1, 64, 16]
 
     size_t w_bf16_elems_     = 0;
+    size_t x_bf16_elems_     = 0;
     __nv_bfloat16* d_x_bf16_ = nullptr;
     __nv_bfloat16* d_y_bf16_ = nullptr;
     __nv_bfloat16* d_w_bf16_ = nullptr;

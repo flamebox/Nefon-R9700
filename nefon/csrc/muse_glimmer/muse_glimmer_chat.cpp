@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -440,6 +442,26 @@ std::string format_muse_glimmer_chat_prompt(
     std::vector<std::string> sys_parts;
     sys_parts.push_back("You are an open source large language model trained by Meta Superintelligence Labs");
     sys_parts.push_back("Knowledge cutoff: 2026-02-28.");
+    {
+        // The model card's chat template injects strftime_now('%Y-%m-%d') as
+        // "Current date: ...". Omitting it changed the system prompt (11 tokens)
+        // and shifted the model's generation trajectory.
+        std::string cur_date;
+        if (const char* env_d = std::getenv("NEFON_CHAT_CURRENT_DATE")) {
+            cur_date = env_d;
+        } else {
+            std::time_t now = std::time(nullptr);
+            std::tm lt{};
+#ifdef _WIN32
+            localtime_s(&lt, &now);
+#else
+            localtime_r(&now, &lt);
+#endif
+            char buf[16];
+            if (std::strftime(buf, sizeof(buf), "%Y-%m-%d", &lt) > 0) cur_date = buf;
+        }
+        if (!cur_date.empty()) sys_parts.push_back("Current date: " + cur_date + ".");
+    }
     if (!instructions.empty()) {
         sys_parts.push_back(instructions);
     }

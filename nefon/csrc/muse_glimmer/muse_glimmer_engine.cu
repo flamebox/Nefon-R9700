@@ -1196,8 +1196,18 @@ void MuseGlimmerEngine::commit_tree_slots(
     }
 
     if (accepted_tokens != nullptr) {
+        // history_ids_ / slot_history_ hold the RAW token sequence. After
+        // PHOTON compression, physical KV positions (base_pos) no longer
+        // align with raw history indices: raw = physical + (compressed
+        // middle length). The verify pass just appended `taps_stride` raw
+        // draft-block rows, so rewrite the first k_acc of THOSE entries.
+        // Using base_pos here corrupted prompt history once the compressed
+        // middle exceeded a physical index (broke prefix reuse at that raw
+        // position).
+        const size_t raw_base = (history_ids_.size() >= size_t(taps_stride))
+            ? (history_ids_.size() - size_t(taps_stride)) : 0;
         for (int i = 0; i < k_acc; ++i) {
-            const size_t pos = size_t(base_pos + i);
+            const size_t pos = raw_base + size_t(i);
             if (pos < history_ids_.size()) history_ids_[pos] = accepted_tokens[i];
             if (!slot_history_.empty() && pos < slot_history_[0].size()) slot_history_[0][pos] = accepted_tokens[i];
         }

@@ -2095,6 +2095,314 @@ void mg_gqa_attention_d128_m_combine_kernel(
     mg_store_attn_res4(res, out, out_bf16, out_f16, off, lane);
 }
 
+// Effective split-K for gfx12 attention: keep enough CTAs for long contexts
+// (max_split) but avoid 32-way partial traffic when only a few K tiles exist.
+__device__ __forceinline__ int mg_attn_eff_split(int total_tiles, int max_split, int tile_div) {
+    if (tile_div <= 0) return max_split > 0 ? max_split : 1;
+    if (total_tiles <= 0) return 1;
+    int s = (total_tiles + tile_div - 1) / tile_div;
+    if (s < 4) s = 4;
+    if (s > max_split) s = max_split;
+    if (s > total_tiles) s = total_tiles;
+    return s > 0 ? s : 1;
+}
+
+__global__ __launch_bounds__(32)
+void mg_gqa_attention_d128_m_combine_dyn_kernel(
+    const float* __restrict__ d_partial,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int n_q_heads, int max_split, int past_len_arg, const int32_t* __restrict__ d_past_len,
+    int M, int sliding_window, int tile_div,
+    __half* __restrict__ out_f16 = nullptr)
+{
+    const int m    = int(blockIdx.x);
+    const int qh   = int(blockIdx.y);
+    const int lane = int(threadIdx.x);
+    const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int blk_k_start = (sliding_window > 0 && past_len + 1 > sliding_window)
+                                ? (past_len + 1 - sliding_window) : 0;
+    const int blk_k_end = past_len + M;
+    const int total_tiles = (blk_k_end > blk_k_start) ? ((blk_k_end - blk_k_start + 15) >> 4) : 0;
+    const int split_k = mg_attn_eff_split(total_tiles, max_split, tile_div);
+    const size_t base = (size_t(m) * size_t(n_q_heads) + size_t(qh)) * size_t(max_split);
+
+    float m_glob = -1e30f;
+    for (int sp = 0; sp < split_k; ++sp) {
+        const float* p = d_partial + (base + size_t(sp)) * 130;
+        const float l_sp = p[129];
+        if (l_sp > 0.0f) m_glob = fmaxf(m_glob, p[128]);
+    }
+
+    float l_tot = 0.0f;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int sp = 0; sp < split_k; ++sp) {
+        const float* p = d_partial + (base + size_t(sp)) * 130;
+        const float l_sp = p[129];
+        if (l_sp > 0.0f) {
+            const float w = l_sp * __expf(p[128] - m_glob);
+            const float4 v = reinterpret_cast<const float4*>(p)[lane];
+            acc.x += w * v.x;
+            acc.y += w * v.y;
+            acc.z += w * v.z;
+            acc.w += w * v.w;
+            l_tot += w;
+        }
+    }
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    float4 res = make_float4(acc.x * inv_l, acc.y * inv_l, acc.z * inv_l, acc.w * inv_l);
+    const size_t off = (size_t(m) * size_t(n_q_heads) + size_t(qh)) * 128;
+    if (gate != nullptr) {
+        const float4 g4 = reinterpret_cast<const float4*>(gate + off)[lane];
+        res.x *= 1.0f / (1.0f + __expf(-g4.x));
+        res.y *= 1.0f / (1.0f + __expf(-g4.y));
+        res.z *= 1.0f / (1.0f + __expf(-g4.z));
+        res.w *= 1.0f / (1.0f + __expf(-g4.w));
+    }
+    mg_store_attn_res4(res, out, out_bf16, out_f16, off, lane);
+}
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX12)
+namespace {
+using mg_wmma_bf16x8_t = short __attribute__((ext_vector_type(8)));
+using mg_wmma_f32x8_t = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ mg_wmma_bf16x8_t mg_wmma_ld_bf16x8(const void* p) {
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    return __builtin_bit_cast(mg_wmma_bf16x8_t, a);
+}
+__device__ __forceinline__ mg_wmma_f32x8_t mg_wmma_bf16_16x16x16(
+    mg_wmma_bf16x8_t a, mg_wmma_bf16x8_t b, mg_wmma_f32x8_t c) {
+    mg_wmma_f32x8_t r = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+    asm volatile("" : "+v"(r));
+    return r;
+}
+__device__ __forceinline__ mg_wmma_bf16x8_t mg_pack_bf16x8(const float v[8]) {
+    uint4 u;
+    const __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16(v[0]), __float2bfloat16(v[1]));
+    const __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16(v[2]), __float2bfloat16(v[3]));
+    const __nv_bfloat162 b2 = __halves2bfloat162(__float2bfloat16(v[4]), __float2bfloat16(v[5]));
+    const __nv_bfloat162 b3 = __halves2bfloat162(__float2bfloat16(v[6]), __float2bfloat16(v[7]));
+    u.x = *reinterpret_cast<const uint32_t*>(&b0);
+    u.y = *reinterpret_cast<const uint32_t*>(&b1);
+    u.z = *reinterpret_cast<const uint32_t*>(&b2);
+    u.w = *reinterpret_cast<const uint32_t*>(&b3);
+    return __builtin_bit_cast(mg_wmma_bf16x8_t, u);
+}
+} // namespace
+
+// RDNA4 (gfx12) GQA-16 decode/verify attention with 16x16x16 bf16 WMMA.
+// One workgroup = one KV head, all M<=16 query rows, all 16 q heads per KV
+// head (one warp per q head, 512 threads). Strided LDS layouts keep 16-byte
+// fragment reads conflict-free; split-K partials reuse the existing 130-float
+// layout and m-combine epilogue (gate + out dtype).
+template <bool IS_INT8>
+__global__ __launch_bounds__(512)
+void mg_gqa_attention_d128_gqa16_wmma_gfx12_kernel(
+    const float* __restrict__ q,
+    const void* __restrict__ k_cache_v,
+    const void* __restrict__ v_cache_v,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
+    float* __restrict__ d_partial,
+    int split_k,
+    int past_len_arg, const int32_t* __restrict__ d_past_len,
+    int M, int n_q_heads, int n_kv_heads,
+    int sliding_window, int cache_capacity,
+    const int32_t* __restrict__ d_page_table,
+    const uint32_t* __restrict__ d_tree_mask,
+    const int32_t* __restrict__ d_tree_depth,
+    int tile_div)
+{
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int kvh = int(blockIdx.y);
+    const int sp = int(blockIdx.z);
+    if (kvh >= n_kv_heads) return;
+
+    const int m = l16;
+    const bool valid_m = (m < M);
+    const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int qh = kvh * 16 + warp;
+    constexpr float kScale = 0.08838834764831844f;
+
+    const int blk_k_min_pos = past_len;
+    const int blk_k_start = (sliding_window > 0 && blk_k_min_pos + 1 > sliding_window)
+                                ? (blk_k_min_pos + 1 - sliding_window) : 0;
+    const int blk_k_end = past_len + M;
+    const int total_tiles = (blk_k_end > blk_k_start) ? ((blk_k_end - blk_k_start + 15) >> 4) : 0;
+    const int eff_split = mg_attn_eff_split(total_tiles, split_k, tile_div);
+    if (sp >= eff_split) return;
+    const int t0 = (sp * total_tiles) / eff_split;
+    const int t1 = ((sp + 1) * total_tiles) / eff_split;
+
+    const int q_pos = valid_m ? (past_len + m) : -1;
+    const int q_depth_pos = valid_m ? (past_len + (d_tree_depth ? d_tree_depth[m] : m)) : -1;
+    const int k_start_m = (valid_m && sliding_window > 0 && q_depth_pos + 1 > sliding_window)
+                              ? (q_depth_pos + 1 - sliding_window) : 0;
+    const uint32_t tree_mask_m = (valid_m && d_tree_mask) ? d_tree_mask[m] : 0u;
+
+    mg_wmma_bf16x8_t qf[8];
+    #pragma unroll
+    for (int dc = 0; dc < 8; ++dc) {
+        float v[8];
+        if (valid_m) {
+            const float* qp = q + (size_t(m) * size_t(n_q_heads) + size_t(qh)) * 128 + dc * 16 + hi * 8;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = qp[j] * kScale;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = 0.0f;
+        }
+        qf[dc] = mg_pack_bf16x8(v);
+    }
+
+    mg_wmma_f32x8_t o_acc[8];
+    #pragma unroll
+    for (int dc = 0; dc < 8; ++dc)
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) o_acc[dc][j] = 0.0f;
+    float m_max = -1e30f, l_sum = 0.0f;
+
+    __shared__ __nv_bfloat16 s_K[16][136];
+    __shared__ __nv_bfloat16 s_V[128][24];
+
+    const int8_t* k_i8  = static_cast<const int8_t*>(k_cache_v);
+    const int8_t* v_i8  = static_cast<const int8_t*>(v_cache_v);
+    const __half* k_f16 = static_cast<const __half*>(k_cache_v);
+    const __half* v_f16 = static_cast<const __half*>(v_cache_v);
+
+    for (int kt = t0; kt < t1; ++kt) {
+        const int kp_base = blk_k_start + (kt << 4);
+        const int tile_len = min(16, blk_k_end - kp_base);
+        if (tid < 256) {
+            const int lt = tid >> 4;
+            const int ld = tid & 15;
+            if (lt < tile_len) {
+                const int slot = mg_kv_slot_index(kp_base + lt, cache_capacity, d_page_table);
+                const size_t s_off = size_t(slot) * size_t(n_kv_heads) + size_t(kvh);
+                const size_t kv_off = s_off * 128 + size_t(ld) * 8;
+                if constexpr (IS_INT8) {
+                    const float ks = k_scale[s_off];
+                    const float vs = v_scale[s_off];
+                    const int2 pk_k = *reinterpret_cast<const int2*>(k_i8 + kv_off);
+                    const int2 pk_v = *reinterpret_cast<const int2*>(v_i8 + kv_off);
+                    const float4 kf0 = unpack_i8x4(pk_k.x), kf1 = unpack_i8x4(pk_k.y);
+                    const float4 vf0 = unpack_i8x4(pk_v.x), vf1 = unpack_i8x4(pk_v.y);
+                    uint4 ku;
+                    const __nv_bfloat162 kb0 = __halves2bfloat162(__float2bfloat16(kf0.x * ks), __float2bfloat16(kf0.y * ks));
+                    const __nv_bfloat162 kb1 = __halves2bfloat162(__float2bfloat16(kf0.z * ks), __float2bfloat16(kf0.w * ks));
+                    const __nv_bfloat162 kb2 = __halves2bfloat162(__float2bfloat16(kf1.x * ks), __float2bfloat16(kf1.y * ks));
+                    const __nv_bfloat162 kb3 = __halves2bfloat162(__float2bfloat16(kf1.z * ks), __float2bfloat16(kf1.w * ks));
+                    ku.x = *reinterpret_cast<const uint32_t*>(&kb0);
+                    ku.y = *reinterpret_cast<const uint32_t*>(&kb1);
+                    ku.z = *reinterpret_cast<const uint32_t*>(&kb2);
+                    ku.w = *reinterpret_cast<const uint32_t*>(&kb3);
+                    *reinterpret_cast<uint4*>(&s_K[lt][ld * 8]) = ku;
+
+                    s_V[ld * 8 + 0][lt] = __float2bfloat16(vf0.x * vs);
+                    s_V[ld * 8 + 1][lt] = __float2bfloat16(vf0.y * vs);
+                    s_V[ld * 8 + 2][lt] = __float2bfloat16(vf0.z * vs);
+                    s_V[ld * 8 + 3][lt] = __float2bfloat16(vf0.w * vs);
+                    s_V[ld * 8 + 4][lt] = __float2bfloat16(vf1.x * vs);
+                    s_V[ld * 8 + 5][lt] = __float2bfloat16(vf1.y * vs);
+                    s_V[ld * 8 + 6][lt] = __float2bfloat16(vf1.z * vs);
+                    s_V[ld * 8 + 7][lt] = __float2bfloat16(vf1.w * vs);
+                } else {
+                    const uint4 kh = *reinterpret_cast<const uint4*>(k_f16 + kv_off);
+                    const uint4 vh = *reinterpret_cast<const uint4*>(v_f16 + kv_off);
+                    const __half2* kh2 = reinterpret_cast<const __half2*>(&kh);
+                    const __half2* vh2 = reinterpret_cast<const __half2*>(&vh);
+                    uint4 ku;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 kf = __half22float2(kh2[j]);
+                        const __nv_bfloat162 kb = __halves2bfloat162(__float2bfloat16(kf.x), __float2bfloat16(kf.y));
+                        reinterpret_cast<uint32_t*>(&ku)[j] = *reinterpret_cast<const uint32_t*>(&kb);
+                        const float2 vf = __half22float2(vh2[j]);
+                        s_V[ld * 8 + j * 2 + 0][lt] = __float2bfloat16(vf.x);
+                        s_V[ld * 8 + j * 2 + 1][lt] = __float2bfloat16(vf.y);
+                    }
+                    *reinterpret_cast<uint4*>(&s_K[lt][ld * 8]) = ku;
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&s_K[lt][ld * 8]) = make_uint4(0, 0, 0, 0);
+                const __nv_bfloat16 z = __float2bfloat16(0.0f);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) s_V[ld * 8 + j][lt] = z;
+            }
+        }
+        __syncthreads();
+
+        mg_wmma_f32x8_t s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int dc = 0; dc < 8; ++dc) {
+            const mg_wmma_bf16x8_t a = mg_wmma_ld_bf16x8(&s_K[l16][dc * 16 + hi * 8]);
+            s_acc = mg_wmma_bf16_16x16x16(a, qf[dc], s_acc);
+        }
+
+        float svals[8];
+        float mx = -1e30f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int kl = 8 * hi + j;
+            const int k_pos = kp_base + kl;
+            const bool k_ok = valid_m && (kl < tile_len) && (k_pos >= k_start_m) &&
+                              mg_tree_k_ok(k_pos, past_len, q_pos, tree_mask_m, d_tree_mask != nullptr);
+            const float sv = k_ok ? s_acc[j] : -1e30f;
+            svals[j] = sv;
+            mx = fmaxf(mx, sv);
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 16));
+        const float new_max = fmaxf(m_max, mx);
+        const float alpha = (new_max > -1e20f) ? __expf(m_max - new_max) : 1.0f;
+        float pv[8];
+        float ps = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float p = (svals[j] > -1e20f) ? __expf(svals[j] - new_max) : 0.0f;
+            pv[j] = p;
+            ps += p;
+        }
+        ps += __shfl_xor_sync(0xFFFFFFFFu, ps, 16);
+        l_sum = l_sum * alpha + ps;
+        m_max = new_max;
+
+        #pragma unroll
+        for (int dc = 0; dc < 8; ++dc)
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) o_acc[dc][j] *= alpha;
+
+        const mg_wmma_bf16x8_t p_frag = mg_pack_bf16x8(pv);
+        #pragma unroll
+        for (int dc = 0; dc < 8; ++dc) {
+            const mg_wmma_bf16x8_t va = mg_wmma_ld_bf16x8(&s_V[dc * 16 + l16][hi * 8]);
+            o_acc[dc] = mg_wmma_bf16_16x16x16(va, p_frag, o_acc[dc]);
+        }
+        __syncthreads();
+    }
+
+    if (valid_m) {
+        const size_t p_off = ((size_t(m) * size_t(n_q_heads) + size_t(qh)) * size_t(split_k) + size_t(sp)) * 130;
+        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        #pragma unroll
+        for (int dc = 0; dc < 8; ++dc) {
+            float* dst = d_partial + p_off + dc * 16 + hi * 8;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) dst[j] = o_acc[dc][j] * inv_l;
+        }
+        if (hi == 0) {
+            d_partial[p_off + 128] = m_max;
+            d_partial[p_off + 129] = l_sum;
+        }
+    }
+}
+
+#endif
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
 template <bool IS_INT8>
 __global__ __launch_bounds__(256)
@@ -2726,6 +3034,31 @@ void launch_mg_gqa_attention_i8(
         }
         if (M >= 2) {
             if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX12)
+                if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr &&
+                    (n_q_heads / (n_kv_heads > 0 ? n_kv_heads : 1)) == 16) {
+                    int split_k = 32;
+                    if (const char* e = std::getenv("NEFON_HIP_ATTN_SPLIT")) {
+                        const int v = std::atoi(e);
+                        if (v > 0) split_k = std::min(v, 32); // d_attn_partial_ is sized for split_k<=32
+                    }
+                    int tile_div = 8;
+                    if (const char* e = std::getenv("NEFON_HIP_ATTN_TILE_DIV")) {
+                        const int v = std::atoi(e);
+                        if (v > 0) tile_div = v;
+                    }
+                    if (std::getenv("NEFON_NO_DYN_ATTN_SPLIT") != nullptr) tile_div = 0;
+                    dim3 grid(1, n_kv_heads, split_k);
+                    mg_gqa_attention_d128_gqa16_wmma_gfx12_kernel<true><<<grid, 512, 0, stream>>>(
+                        q, k_cache, v_cache, k_scale, v_scale, d_partial, split_k, past_len, d_past_len,
+                        M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
+                        d_tree_mask, d_tree_depth, tile_div);
+                    mg_gqa_attention_d128_m_combine_dyn_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
+                        d_partial, gate, out, out_bf16, n_q_heads, split_k, past_len, d_past_len,
+                        M, sliding_window, tile_div, out_f16);
+                    return;
+                }
+#endif
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
                 if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
                     const int split_k = (d_past_len != nullptr) ? ((sliding_window > 0 && sliding_window <= 2080) ? 12 : 24) : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? 24 : 16));
@@ -2806,6 +3139,31 @@ void launch_mg_gqa_attention(
             }
             if (M >= 4) {
                 if (M <= 16 && d_partial != nullptr && (d_past_len != nullptr || past_len >= 64)) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX12)
+                    if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr &&
+                        (n_q_heads / (n_kv_heads > 0 ? n_kv_heads : 1)) == 16) {
+                        int split_k = 32;
+                        if (const char* e = std::getenv("NEFON_HIP_ATTN_SPLIT")) {
+                            const int v = std::atoi(e);
+                            if (v > 0) split_k = std::min(v, 32); // d_attn_partial_ is sized for split_k<=32
+                        }
+                        int tile_div = 8;
+                        if (const char* e = std::getenv("NEFON_HIP_ATTN_TILE_DIV")) {
+                            const int v = std::atoi(e);
+                            if (v > 0) tile_div = v;
+                        }
+                        if (std::getenv("NEFON_NO_DYN_ATTN_SPLIT") != nullptr) tile_div = 0;
+                        dim3 grid(1, n_kv_heads, split_k);
+                        mg_gqa_attention_d128_gqa16_wmma_gfx12_kernel<false><<<grid, 512, 0, stream>>>(
+                            q, k_cache, v_cache, nullptr, nullptr, d_partial, split_k, past_len, d_past_len,
+                            M, n_q_heads, n_kv_heads, sliding_window, cache_capacity, d_page_table,
+                            d_tree_mask, d_tree_depth, tile_div);
+                        mg_gqa_attention_d128_m_combine_dyn_kernel<<<dim3(M, n_q_heads), 32, 0, stream>>>(
+                            d_partial, gate, out, out_bf16, n_q_heads, split_k, past_len, d_past_len,
+                            M, sliding_window, tile_div, out_f16);
+                        return;
+                    }
+#endif
 #if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
                     if (std::getenv("NEFON_NO_WMMA_ATTN") == nullptr) {
                         const int split_k = (d_past_len != nullptr) ? ((sliding_window > 0 && sliding_window <= 2080) ? 12 : 24) : ((past_len >= 65536) ? 32 : ((past_len >= 4096) ? 24 : 16));

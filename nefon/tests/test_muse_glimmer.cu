@@ -882,6 +882,123 @@ int main() {
         cudaFree(de); cudaFree(dh); cudaFree(dwe); cudaFree(dwh); cudaFree(dcat);
     }
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX12)
+    // gfx12 BF16 WMMA linear + fused Q4_K gate/up+SiLU parity.
+    {
+        auto repack_block_major = [](const std::vector<uint8_t>& row_major, int N, int K) {
+            const int nb = K / 256;
+            const size_t rb = size_t(nb) * 144;
+            std::vector<uint8_t> out(row_major.size());
+            for (int b = 0; b < nb; ++b)
+                for (int r = 0; r < N; ++r)
+                    std::memcpy(&out[(size_t(b) * size_t(N) + size_t(r)) * 144],
+                                row_major.data() + size_t(r) * rb + size_t(b) * 144, 144);
+            return out;
+        };
+        for (int tc = 0; tc < 2; ++tc) {
+            const int M = tc == 0 ? 16 : 15;
+            const int N = tc == 0 ? 160 : 256;
+            const int K = 512;
+            std::vector<__nv_bfloat16> hw(size_t(N) * K), hx(size_t(M) * K);
+            for (size_t i = 0; i < hw.size(); ++i) hw[i] = __float2bfloat16(0.02f * std::sin(0.011f * float(i) + 0.3f));
+            for (size_t i = 0; i < hx.size(); ++i) hx[i] = __float2bfloat16(0.5f * std::cos(0.017f * float(i) + 0.3f));
+            std::vector<float> xf(size_t(M) * K);
+            for (size_t i = 0; i < xf.size(); ++i) xf[i] = __bfloat162float(hx[i]);
+            std::vector<float> ref(size_t(M) * N, 0.0f);
+            for (int m = 0; m < M; ++m)
+                for (int n = 0; n < N; ++n) {
+                    double s = 0.0;
+                    for (int k = 0; k < K; ++k)
+                        s += double(__bfloat162float(hw[size_t(n) * K + k])) * double(xf[size_t(m) * K + k]);
+                    ref[size_t(m) * N + n] = float(s);
+                }
+            __nv_bfloat16 *dw, *dxb;
+            float *dx, *dy, *dpart;
+            check_cuda(cudaMalloc(&dw, hw.size() * sizeof(__nv_bfloat16)), "gfx12bw");
+            check_cuda(cudaMalloc(&dxb, hx.size() * sizeof(__nv_bfloat16)), "gfx12bxb");
+            check_cuda(cudaMalloc(&dx, xf.size() * sizeof(float)), "gfx12bx");
+            check_cuda(cudaMalloc(&dy, ref.size() * sizeof(float)), "gfx12by");
+            check_cuda(cudaMalloc(&dpart, 100000 * sizeof(float)), "gfx12bp");
+            check_cuda(cudaMemcpy(dw, hw.data(), hw.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice), "gfx12bwcp");
+            check_cuda(cudaMemcpy(dx, xf.data(), xf.size() * sizeof(float), cudaMemcpyHostToDevice), "gfx12bxcp");
+            const bool ok = hf::ggml_q::launch_ggml_linear_bf16_gfx12(
+                dw, dx, dy, M, N, K, stream, dpart, 100000, dxb, hx.size());
+            assert(ok);
+            check_cuda(cudaStreamSynchronize(stream), "gfx12 bf16 sync");
+            std::vector<float> got(ref.size());
+            check_cuda(cudaMemcpy(got.data(), dy, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "gfx12bycp");
+            float md = 0.0f;
+            for (size_t i = 0; i < ref.size(); ++i) md = std::max(md, std::fabs(got[i] - ref[i]));
+            std::printf("[test_muse_glimmer] gfx12 BF16 WMMA M=%d N=%d max_diff=%.3e\n", M, N, md);
+            if (md > 5e-3f) { std::fprintf(stderr, "FAIL: gfx12 BF16 WMMA max_diff=%.3e\n", md); return 1; }
+            cudaFree(dw); cudaFree(dxb); cudaFree(dx); cudaFree(dy); cudaFree(dpart);
+        }
+        for (int tc = 0; tc < 2; ++tc) {
+            const int M = tc == 0 ? 16 : 5;
+            const int N = tc == 0 ? 160 : 96;
+            const int K = 512;
+            const int nb = K / 256;
+            const size_t row_bytes = size_t(nb) * 144;
+            std::vector<uint8_t> hwg(size_t(N) * row_bytes), hwu(size_t(N) * row_bytes);
+            for (size_t i = 0; i < hwg.size(); ++i) {
+                hwg[i] = uint8_t((i * 53 + 7) & 0xFF);
+                hwu[i] = uint8_t((i * 29 + 19) & 0xFF);
+            }
+            for (int r = 0; r < N; ++r)
+                for (int sb = 0; sb < nb; ++sb) {
+                    uint8_t* bg = &hwg[size_t(r) * row_bytes + size_t(sb) * 144];
+                    uint8_t* bu = &hwu[size_t(r) * row_bytes + size_t(sb) * 144];
+                    bg[0] = 0x00; bg[1] = 0x38; bg[2] = 0x00; bg[3] = 0x34;
+                    bu[0] = 0x00; bu[1] = 0x38; bu[2] = 0x00; bu[3] = 0x30;
+                    for (int b = 4; b < 16; ++b) { bg[b] &= 0x3F; bu[b] &= 0x3F; }
+                }
+            std::vector<float> hx(size_t(M) * K);
+            for (int m = 0; m < M; ++m)
+                for (int k = 0; k < K; ++k)
+                    hx[size_t(m) * K + k] = std::sin(0.021f * float(m * 13 + k)) * 0.5f;
+            auto rmg = repack_block_major(hwg, N, K);
+            auto rmu = repack_block_major(hwu, N, K);
+            uint8_t *dwg, *dwu;
+            float *dx, *dy, *dyg, *dyu, *dpart;
+            __half* dxf;
+            check_cuda(cudaMalloc(&dwg, rmg.size()), "gfx12qwg");
+            check_cuda(cudaMalloc(&dwu, rmu.size()), "gfx12qwu");
+            check_cuda(cudaMalloc(&dx, hx.size() * sizeof(float)), "gfx12qx");
+            check_cuda(cudaMalloc(&dy, size_t(M) * N * sizeof(float)), "gfx12qy");
+            check_cuda(cudaMalloc(&dyg, size_t(M) * N * sizeof(float)), "gfx12qyg");
+            check_cuda(cudaMalloc(&dyu, size_t(M) * N * sizeof(float)), "gfx12qyu");
+            check_cuda(cudaMalloc(&dpart, 100000 * sizeof(float)), "gfx12qp");
+            check_cuda(cudaMalloc(&dxf, hx.size() * sizeof(__half)), "gfx12qxf");
+            check_cuda(cudaMemcpy(dwg, rmg.data(), rmg.size(), cudaMemcpyHostToDevice), "gfx12qwgcp");
+            check_cuda(cudaMemcpy(dwu, rmu.data(), rmu.size(), cudaMemcpyHostToDevice), "gfx12qwucp");
+            check_cuda(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "gfx12qxcp");
+            const bool ok_sep = hf::ggml_q::launch_ggml_q4k_linear_f16_gfx12(
+                dwg, dx, dyg, M, N, K, stream, dpart, 100000, dxf, hx.size());
+            const bool ok_sep2 = hf::ggml_q::launch_ggml_q4k_linear_f16_gfx12(
+                dwu, dx, dyu, M, N, K, stream, dpart, 100000, dxf, hx.size());
+            const bool ok_f = hf::ggml_q::launch_ggml_q4k_gate_up_silu_f16_gfx12(
+                dwg, dwu, dx, dy, M, N, K, stream, dpart, 100000, dxf, hx.size());
+            assert(ok_sep && ok_sep2 && ok_f);
+            check_cuda(cudaStreamSynchronize(stream), "gfx12 q4k sync");
+            std::vector<float> got(size_t(M) * N), sg(size_t(M) * N), su(size_t(M) * N);
+            check_cuda(cudaMemcpy(got.data(), dy, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "gfx12qycp");
+            check_cuda(cudaMemcpy(sg.data(), dyg, sg.size() * sizeof(float), cudaMemcpyDeviceToHost), "gfx12qygcp");
+            check_cuda(cudaMemcpy(su.data(), dyu, su.size() * sizeof(float), cudaMemcpyDeviceToHost), "gfx12qyucp");
+            float md = 0.0f, mag = 0.0f;
+            for (size_t i = 0; i < got.size(); ++i) {
+                const float exp_s = (sg[i] / (1.0f + std::exp(-sg[i]))) * su[i];
+                md = std::max(md, std::fabs(got[i] - exp_s));
+                mag = std::max(mag, std::fabs(exp_s));
+            }
+            std::printf("[test_muse_glimmer] gfx12 fused Q4K gate/up+SiLU M=%d N=%d max_diff=%.3e (rel %.2e)\n",
+                        M, N, md, mag > 0.0f ? md / mag : 0.0f);
+            if (md > 1e-3f * (1.0f + mag)) { std::fprintf(stderr, "FAIL: gfx12 fused Q4K max_diff=%.3e\n", md); return 1; }
+            cudaFree(dwg); cudaFree(dwu); cudaFree(dx); cudaFree(dy); cudaFree(dyg); cudaFree(dyu);
+            cudaFree(dpart); cudaFree(dxf);
+        }
+    }
+#endif
+
     cudaStreamDestroy(stream);
     std::printf("[test_muse_glimmer] ALL PASSED\n");
     return 0;

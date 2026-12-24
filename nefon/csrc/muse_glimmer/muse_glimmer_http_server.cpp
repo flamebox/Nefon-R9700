@@ -1,4 +1,5 @@
 #include "muse_glimmer_http_server.hpp"
+#include "spec_residual.hpp"
 #include "http_common.hpp"
 #include "server_helpers.hpp"
 #include "ngram_draft_matcher.hpp"
@@ -130,9 +131,10 @@ std::string resolve_reasoning_effort(const nlohmann::json& j) {
             return kw["reasoning_effort"].get<std::string>();
         }
     }
-    if (j.contains("enable_thinking") && j["enable_thinking"].is_boolean() && !j["enable_thinking"].get<bool>()) {
-        return "low";
-    }
+    // Official Muse-Glimmer template: enable_thinking=false only makes the
+    // assistant open the answer channel (` to=user<|message|>`); it does NOT
+    // change the system prompt's "Reasoning strength" (still the template
+    // default xhigh = 512 unless the client names an explicit effort).
     return "xhigh";
 }
 
@@ -642,6 +644,24 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         (engine_.cur_pos() >> 7) != (static_cast<int>(lcp) >> 7)) {
         lcp &= ~size_t(127u);
     }
+    // Capture the first mismatch snippet BEFORE prefix reuse/reset mutates
+    // history_ids_ (otherwise the diagnostic always prints empty context).
+    const bool diff_log_on = [&]() {
+        const char* pd = std::getenv("NEFON_PREFIX_DIFF_LOG");
+        return pd && pd[0] != '\0' && std::atoi(pd) != 0;
+    }();
+    size_t diff_lcp_snapshot = 0;
+    std::string diff_ctx_h, diff_ctx_p;
+    if (diff_log_on) {
+        diff_lcp_snapshot = lcp;
+        if (raw_lcp < hist.size() && raw_lcp < prompt_ids.size()) {
+            const size_t s = (raw_lcp > 16) ? (raw_lcp - 16) : 0;
+            const size_t eh = std::min(hist.size(), raw_lcp + 16);
+            const size_t ep = std::min(prompt_ids.size(), raw_lcp + 16);
+            for (size_t i = s; i < eh; ++i) diff_ctx_h += tok_.decode_one(hist[i], false);
+            for (size_t i = s; i < ep; ++i) diff_ctx_p += tok_.decode_one(prompt_ids[i], false);
+        }
+    }
     bool reuse_failed = false;
     const bool no_cache = no_cache_req_.load(std::memory_order_relaxed);
     if (no_cache) {
@@ -660,26 +680,18 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             hist.size(), raw_lcp, res.prefix_hit, swa_clamped, photon_cleared, reuse_failed,
             session_switched_.load(std::memory_order_relaxed));
     }
-    if (const char* pd = std::getenv("NEFON_PREFIX_DIFF_LOG"); pd && pd[0] != '\0' && std::atoi(pd) != 0) {
-        std::string ctx_h, ctx_p;
-        if (raw_lcp < hist.size() && raw_lcp < prompt_ids.size()) {
-            const size_t s = (raw_lcp > 8) ? (raw_lcp - 8) : 0;
-            const size_t eh = std::min(hist.size(), raw_lcp + 8);
-            const size_t ep = std::min(prompt_ids.size(), raw_lcp + 8);
-            for (size_t i = s; i < eh; ++i) ctx_h += tok_.decode_one(hist[i], false);
-            for (size_t i = s; i < ep; ++i) ctx_p += tok_.decode_one(prompt_ids[i], false);
-        }
+    if (diff_log_on) {
         std::fprintf(stderr,
-            "[PrefixDiff] rid=%llu hist=%zu prompt=%zu raw_lcp=%zu hit=%zu cur_pos=%d\n"
+            "[PrefixDiff] rid=%llu hist=%zu prompt=%zu raw_lcp=%zu lcp_in=%zu hit=%zu cur_pos=%d\n"
             "  hist@diff:   %s\n"
             "  prompt@diff: %s\n",
             static_cast<unsigned long long>(rid), hist.size(), prompt_ids.size(),
-            raw_lcp, res.prefix_hit, engine_.cur_pos(),
-            ctx_h.c_str(), ctx_p.c_str());
+            raw_lcp, diff_lcp_snapshot, res.prefix_hit, engine_.cur_pos(),
+            diff_ctx_h.c_str(), diff_ctx_p.c_str());
         {
             std::lock_guard<std::mutex> lk(stats_mtx_);
             last_prefix_diff_snippet_ = "pos=" + std::to_string(raw_lcp) +
-                " hist=[" + ctx_h.substr(0, 64) + "] prompt=[" + ctx_p.substr(0, 64) + "]";
+                " hist=[" + diff_ctx_h.substr(0, 64) + "] prompt=[" + diff_ctx_p.substr(0, 64) + "]";
         }
     }
 
@@ -843,6 +855,24 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         std::vector<int32_t> topk_ids(use_topk64 ? size_t(B) * 64ULL : 0);
         std::vector<float> topk_vals(use_topk64 ? size_t(B) * 64ULL : 0);
         std::vector<float> logits_all((!greedy && !use_topk64) ? size_t(B) * size_t(vocab_size) : 0);
+        // Standard token-wise residual acceptance (spec_residual.hpp).
+        // Requires: draft tokens DRAWN from the exported draft distribution
+        // Q, target top-64 planes, and the linear (non-tree) chain. The
+        // tree path keeps exact-match acceptance (unbiased, but a different
+        // acceptance rule than traversal verification). Off by default;
+        // enable with NEFON_DF2_RESIDUAL=1 and A/B against =0.
+        const bool use_residual = (!greedy && use_topk64 && std::getenv("NEFON_DF2_RESIDUAL") != nullptr &&
+                                   dflash_->draft_probs_supported());
+        if (!greedy && use_topk64 && std::getenv("NEFON_DF2_RESIDUAL") != nullptr && !dflash_->draft_probs_supported()) {
+            std::fprintf(stderr, "[DF2] NEFON_DF2_RESIDUAL set but drafter cannot export Q; falling back to exact-match acceptance\n");
+        }
+        std::vector<int32_t> dq_ids(use_residual ? size_t(B - 1) * 16ULL : 0);
+        std::vector<float> dq_scores(use_residual ? size_t(B - 1) * 16ULL : 0);
+        // Wide raw draft plane is only needed for the offline calibration dump
+        // (NEFON_DF2_DUMP_PLANES); the online residual path uses the top-16 plane.
+        const bool dump_planes = (std::getenv("NEFON_DF2_DUMP_PLANES") != nullptr);
+        std::vector<int32_t> dqa_ids(dump_planes ? size_t(B - 1) * size_t(MuseGlimmerDFlash2::kDraftWide) : 0);
+        std::vector<float> dqa_scores(dump_planes ? size_t(B - 1) * size_t(MuseGlimmerDFlash2::kDraftWide) : 0);
         const bool df2_dbg = (std::getenv("NEFON_DF2_DEBUG") != nullptr);
         const bool use_ngram = (std::getenv("NEFON_NO_DF2_NGRAM") == nullptr);
         const bool use_df2_tree = (std::getenv("NEFON_NO_DF2_TREE") == nullptr);
@@ -852,7 +882,20 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
         }
         double dbg_draft_ms = 0.0, dbg_verify_ms = 0.0, dbg_accept_ms = 0.0;
         int mtp_hidden_row = -1;
+        // Row-level acceptance diagnostics (NEFON_DF2_DIAG=1): compare the
+        // measured per-row accept rate against the theoretical proxies so
+        // residual-mode tuning can be judged on like-for-like rows.
+        const bool df2_diag = (std::getenv("NEFON_DF2_DIAG") != nullptr);
+        double diag_rows = 0.0, diag_acc = 0.0, diag_exp = 0.0, diag_argmax = 0.0;
+        // Position up to which the drafter's context KV is synced with the
+        // target engine. Normally equals engine_.cur_pos() at each step top;
+        // a step that ends early (emit_tok != 0) leaves drafter trailing by
+        // the tokens committed in that step -- the channel-switch path below
+        // catches it up from taps_buffer() before prefilling the switch.
+        int df2_ctx_pos = engine_.cur_pos();
+        bool switched_after_think = false;
 
+        for (;;) {
         while (static_cast<int>(res.gen_ids.size()) < limit) {
             if (tok_.is_stop_token(next_tok)) {
                 res.finish_reason = "stop";
@@ -867,19 +910,30 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             const auto td0 = std::chrono::steady_clock::now();
             const bool ngram_hit = use_ngram &&
                 ngram.try_match_fastpath(next_tok, B, draft_block.data(), /*min_avail=*/8);
-            const bool can_tree = (B == 16) && !ngram_hit && use_df2_tree && (base_pos >= 64) &&
+            // return_logprobs reads per-position logprobs from the linear
+            // sample_row path; a tree step samples slots out of emission order
+            // and only keeps the last pending logprob, so keep it linear.
+            const bool can_tree = (B == 16) && !ngram_hit && use_df2_tree && !use_residual && !params.return_logprobs && (base_pos >= 64) &&
                                   (!engine_.use_kvarn_global() || ((base_pos & 127) + B < 128));
             if (!ngram_hit) {
                 int64_t mtp1_tok = -1;
-                if (mtp1_ && mtp1_->is_initialized() && mtp_hidden_row >= 0) {
+                // Residual mode: the draft token must be a draw from the
+                // exported Q, so MTP-1 override and ngram splicing (which
+                // rewrite draft tokens after the draw) are disabled.
+                if (!use_residual && mtp1_ && mtp1_->is_initialized() && mtp_hidden_row >= 0) {
                     const float* h_ptr = engine_.hidden_buffer() +
                         size_t(mtp_hidden_row) * size_t(engine_.config().hidden_size);
                     mtp1_tok = mtp1_->predict_next(next_tok, h_ptr);
                 }
                 int64_t top2_01[4] = {-1, -1, -1, -1};
                 dflash_->draft_block(next_tok, base_pos, draft_block.data(), mtp1_tok,
-                                     can_tree ? top2_01 : nullptr);
-                if (use_ngram) {
+                                     can_tree ? top2_01 : nullptr,
+                                     use_residual ? dq_ids.data() : nullptr,
+                                     use_residual ? dq_scores.data() : nullptr,
+                                     use_residual, use_residual ? &rng_state : nullptr,
+                                     dqa_ids.empty() ? nullptr : dqa_ids.data(),
+                                     dqa_scores.empty() ? nullptr : dqa_scores.data());
+                if (use_ngram && !use_residual) {
                     (void)ngram.try_splice_tail(next_tok, B, draft_block.data(), /*min_avail=*/4);
                 }
                 if (can_tree) {
@@ -925,8 +979,13 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                                                   topk_vals.data() + size_t(slot) * 64ULL,
                                                   64, params.temperature, params.top_p, params.top_k, rng_state);
                 }
-                return sample_logits(logits_all.data() + size_t(slot) * size_t(vocab_size),
-                                     vocab_size, params.temperature, params.top_p, params.top_k, rng_state);
+                const int32_t tok = sample_logits(logits_all.data() + size_t(slot) * size_t(vocab_size),
+                                                  vocab_size, params.temperature, params.top_p, params.top_k, rng_state,
+                                                  params.min_p, params.repeat_penalty, params.presence_penalty,
+                                                  params.frequency_penalty, &res.gen_ids,
+                                                  params.return_logprobs ? &pending_lp : nullptr, params.top_logprobs);
+                if (params.return_logprobs) has_pending_lp = true;
+                return tok;
             };
 
             int k_acc = 1;
@@ -1013,6 +1072,80 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 engine_.commit_tree_slots(base_pos, accepted_slots, k_acc, accepted_toks,
                                           dflash_->taps_buffer(), B);
                 mtp_hidden_row = accepted_slots[k_acc - 1];
+            } else if (use_residual && !ngram_hit) {
+                // Token-wise residual acceptance: draft tokens were drawn
+                // from the exported draft plane Q; accept with
+                // min(1, P(d)/Q(d)), else resample from norm(max(P-Q,0)).
+                // Output distribution is exactly the target plane P (see
+                // spec_residual.hpp and tests/test_spec_residual.cpp).
+                if (use_ngram) ngram.push_token(draft_block[0]);
+                int status = emit_tok(draft_block[0]);
+                if (status != 0) {
+                    engine_.rewind_to(base_pos + k_acc);
+                    break;
+                }
+                bool all_accepted = true;
+                if (dump_planes) {
+                    // Offline calibration dump: all (B-1) target rows, exported
+                    // draft top-16 selector plane, and the wide 1024 raw plane.
+                    FILE* dump_fp = std::fopen("/tmp/df2_planes.txt", "a");
+                    if (dump_fp) {
+                        for (int j = 0; j < B - 1; ++j) {
+                            std::fprintf(dump_fp, "R %d %d", int(res.spec_steps), j);
+                            for (int c = 0; c < 64; ++c) std::fprintf(dump_fp, " %d %.6g", topk_ids[size_t(j) * 64ULL + size_t(c)], topk_vals[size_t(j) * 64ULL + size_t(c)]);
+                            for (int c = 0; c < 16; ++c) std::fprintf(dump_fp, " %d %.6g", dq_ids[size_t(j) * 16ULL + size_t(c)], dq_scores[size_t(j) * 16ULL + size_t(c)]);
+                            if (!dqa_ids.empty()) {
+                                for (int c = 0; c < MuseGlimmerDFlash2::kDraftWide; ++c) std::fprintf(dump_fp, " %d %.6g", dqa_ids[size_t(j) * size_t(MuseGlimmerDFlash2::kDraftWide) + size_t(c)], dqa_scores[size_t(j) * size_t(MuseGlimmerDFlash2::kDraftWide) + size_t(c)]);
+                            }
+                            std::fprintf(dump_fp, "\n");
+                        }
+                        std::fclose(dump_fp);
+                    }
+                }
+                for (int j = 0; j < B - 1; ++j) {
+                    auto p_plane = hf::spec_residual::build_target_plane(
+                        topk_ids.data() + size_t(j) * 64ULL, topk_vals.data() + size_t(j) * 64ULL,
+                        64, params.temperature, params.top_p, params.top_k);
+                    auto q_plane = hf::spec_residual::build_draft_plane(
+                        dq_ids.data() + size_t(j) * 16ULL, dq_scores.data() + size_t(j) * 16ULL, 16);
+                    if (df2_diag) {
+                        double exp_acc = 0.0;
+                        for (const auto& c : p_plane) exp_acc += std::min(static_cast<double>(c.prob), static_cast<double>(hf::spec_residual::plane_prob(q_plane, c.id)));
+                        int32_t qbest = dq_ids[size_t(j) * 16ULL];
+                        float qbest_s = dq_scores[size_t(j) * 16ULL];
+                        for (int c = 1; c < 16; ++c) {
+                            if (dq_scores[size_t(j) * 16ULL + size_t(c)] > qbest_s) { qbest_s = dq_scores[size_t(j) * 16ULL + size_t(c)]; qbest = dq_ids[size_t(j) * 16ULL + size_t(c)]; }
+                        }
+                        diag_rows += 1.0;
+                        diag_exp += exp_acc;
+                        diag_argmax += hf::spec_residual::plane_prob(p_plane, qbest);
+                    }
+                    auto r = hf::spec_residual::speculative_step(
+                        p_plane, q_plane, static_cast<int32_t>(draft_block[size_t(j + 1)]), rng_state);
+                    if (df2_diag && r.accepted) diag_acc += 1.0;
+                    if (r.accepted) {
+                        ++k_acc;
+                        ++res.spec_accepted;
+                        if (use_ngram) ngram.push_token(r.token);
+                        status = emit_tok(r.token);
+                        if (status != 0) {
+                            stopped = true;
+                            all_accepted = false;
+                            break;
+                        }
+                    } else {
+                        bonus_tok = r.token;
+                        all_accepted = false;
+                        break;
+                    }
+                }
+                if (all_accepted && !stopped) {
+                    auto p_last = hf::spec_residual::build_target_plane(
+                        topk_ids.data() + size_t(B - 1) * 64ULL, topk_vals.data() + size_t(B - 1) * 64ULL,
+                        64, params.temperature, params.top_p, params.top_k);
+                    bonus_tok = hf::spec_residual::sample_plane(p_last, rng_state);
+                }
+                mtp_hidden_row = k_acc - 1;
             } else {
                 if (use_ngram) ngram.push_token(draft_block[0]);
                 int status = emit_tok(draft_block[0]);
@@ -1022,7 +1155,9 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 }
                 for (int j = 0; j < B - 1; ++j) {
                     const int32_t t_tok = sample_row(j);
+                    if (df2_diag) diag_rows += 1.0;
                     if (t_tok == draft_block[size_t(j + 1)]) {
+                        if (df2_diag) diag_acc += 1.0;
                         ++k_acc;
                         ++res.spec_accepted;
                         if (use_ngram) ngram.push_token(t_tok);
@@ -1047,12 +1182,66 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
             if (stopped) break;
             const auto td3 = std::chrono::steady_clock::now();
             dflash_->accept_context(base_pos, k_acc, dflash_->taps_buffer(), B);
+            df2_ctx_pos = base_pos + k_acc;
             const auto td4 = std::chrono::steady_clock::now();
             if (df2_dbg) {
                 dbg_accept_ms += std::chrono::duration<double, std::milli>(td4 - td3).count();
             }
             next_tok = bonus_tok;
         }
+        // Reasoning -> answer channel switch. Inserting the switch prefix is a
+        // server-side prefill, then the loop re-enters speculative decoding so
+        // the whole final answer is drafted/verified instead of falling back
+        // to M=1 decode_step (~30 tok/s) for the rest of the response.
+        if (!think_budget_hit || res.aborted || switched_after_think ||
+            static_cast<int>(res.gen_ids.size()) >= limit) {
+            break;
+        }
+        {
+            // Sync the drafter for tokens committed by the step that broke early
+            // (the loop exits before accept_context when emit_tok returns non-zero).
+            const int miss = engine_.cur_pos() - df2_ctx_pos;
+            if (miss > 0) {
+                dflash_->accept_context(df2_ctx_pos, miss, dflash_->taps_buffer(), B);
+                df2_ctx_pos = engine_.cur_pos();
+            }
+            const std::vector<int64_t> switch_ids =
+                tok_.encode("<|eom|><|start|>assistant to=user<|message|>", true);
+            if (switch_ids.empty() ||
+                engine_.cur_pos() + static_cast<int>(switch_ids.size()) >= engine_.max_seq_len()) {
+                break;
+            }
+            for (int64_t st : switch_ids) {
+                res.gen_ids.push_back(st);
+                generated_text += tok_.decode_one(st, false);
+                if (use_ngram) ngram.push_token(st);
+                if (on_token && !on_token(st)) {
+                    res.aborted = true;
+                    res.finish_reason = "abort";
+                    break;
+                }
+            }
+            if (res.aborted) break;
+            const int32_t sw_last = engine_.prefill_with_taps(
+                switch_ids.data(), static_cast<int>(switch_ids.size()),
+                dflash_->taps_buffer(),
+                [&](int past_len, int chunk_len, const float* d_taps) {
+                    dflash_->accept_context(past_len, chunk_len, d_taps);
+                },
+                greedy ? nullptr : logits.data());
+            df2_ctx_pos = engine_.cur_pos();
+            next_tok = sw_last;
+            if (!greedy) {
+                next_tok = sample_logits(logits.data(), vocab_size, params.temperature, params.top_p, params.top_k, rng_state,
+                                         params.min_p, params.repeat_penalty, params.presence_penalty, params.frequency_penalty,
+                                         &res.gen_ids, params.return_logprobs ? &pending_lp : nullptr, params.top_logprobs);
+                has_pending_lp = params.return_logprobs;
+            }
+            switched_after_think = true;
+            think_budget_hit = false;
+            mtp_hidden_row = -1;
+        }
+        } // for (;;)
         if (df2_dbg && res.spec_steps > 0) {
             std::fprintf(stderr,
                 "[DF2 summary] steps=%llu gen=%zu avg_acc=%.2f (%.2f%%) draft=%.1fms/step verify=%.1fms/step accept=%.1fms/step\n",
@@ -1062,6 +1251,14 @@ MuseGlimmerGenResult MuseGlimmerHttpServer::run_generation(
                 dbg_draft_ms / double(res.spec_steps),
                 dbg_verify_ms / double(res.spec_steps),
                 dbg_accept_ms / double(res.spec_steps));
+            if (df2_diag && diag_rows > 0.0) {
+                std::fprintf(stderr, "[DF2 diag] rows=%.0f measured_accept=%.4f\n",
+                             diag_rows, diag_acc / diag_rows);
+                if (use_residual) {
+                    std::fprintf(stderr, "[DF2 diag] mean sum-min(P,Q)=%.4f, P(argmax Q)=%.4f\n",
+                                 diag_exp / diag_rows, diag_argmax / diag_rows);
+                }
+            }
         }
     } else {
         for (int step = 0; step < limit; ++step) {
@@ -1490,7 +1687,7 @@ void MuseGlimmerHttpServer::run() {
         }
         uint64_t rng = 0x517CC1B727220A95ULL ^ (rid * 0x9E3779B97F4A7C15ULL);
         if (body.contains("seed") && body["seed"].is_number_integer()) {
-            rng = body["seed"].get<uint64_t>() | 1ULL;
+            { const uint64_t sd = body["seed"].get<uint64_t>(); rng = (sd == 0) ? 0x9E3779B97F4A7C15ULL : sd; }
         }
 
         if (!stream) {
@@ -1953,7 +2150,7 @@ void MuseGlimmerHttpServer::run() {
         }
         uint64_t rng = 0x517CC1B727220A95ULL ^ (rid * 0x9E3779B97F4A7C15ULL);
         if (body.contains("seed") && body["seed"].is_number_integer()) {
-            rng = body["seed"].get<uint64_t>() | 1ULL;
+            { const uint64_t sd = body["seed"].get<uint64_t>(); rng = (sd == 0) ? 0x9E3779B97F4A7C15ULL : sd; }
         }
 
         if (!stream) {

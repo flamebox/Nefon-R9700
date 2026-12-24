@@ -241,6 +241,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_multimodal_encoder PRIVATE nefon_core)
     add_test(NAME multimodal_encoder COMMAND test_multimodal_encoder)
 
+    # Token-wise speculative residual sampling: distribution exactness (CPU,
+    # header-only; the NEFON_DF2_RESIDUAL acceptance path depends on it).
+    add_executable(test_spec_residual tests/test_spec_residual.cpp)
+    target_link_libraries(test_spec_residual PRIVATE nefon_core)
+    add_test(NAME spec_residual COMMAND test_spec_residual)
+
     # HTTP server helper contracts (CPU).
     add_executable(test_server_helpers tests/test_server_helpers.cpp)
     target_link_libraries(test_server_helpers PRIVATE nefon_core)
